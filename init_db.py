@@ -209,6 +209,15 @@ def create_tables(conn):
     );
     """)
 
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS deleted_records (
+        id TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        deleted_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id, table_name)
+    );
+    """)
+
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_terminals_code ON terminals (code);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_terminals_category ON terminals (category);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_terminals_sub ON terminals (subcategory);")
@@ -257,6 +266,7 @@ def seed_data(conn, force_reset=False, seed_demo=False, empty_terminals=False):
     if force_reset:
         cursor.execute("DELETE FROM loading_detention;")
         cursor.execute("DELETE FROM unloading_detention;")
+        cursor.execute("DELETE FROM deleted_records;")
         cursor.execute("DELETE FROM audit_log;")
         if empty_terminals:
             cursor.execute("DELETE FROM terminals;")
@@ -316,7 +326,8 @@ def seed_data(conn, force_reset=False, seed_demo=False, empty_terminals=False):
     settings = [
         ("theme_selected_color", "#0a64dc"),
         ("default_tab", "loading"),
-        ("system_version", "Windows 98 Operational Suite v4.10")
+        ("system_version", "Windows 98 Operational Suite v4.10"),
+        ("admin_pin", os.environ.get("ADMIN_PIN", "1234"))
     ]
     cursor.executemany("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?);", settings)
 

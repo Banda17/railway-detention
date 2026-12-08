@@ -219,9 +219,40 @@ def _table_has_user_delete(cursor, table_name):
             "SELECT 1 FROM audit_log WHERE action IN ('DELETE', 'RESET_WIPE') AND table_name IN (?, 'ALL_TABLES') LIMIT 1;",
             (table_name,)
         )
+        if cursor.fetchone() is not None:
+            return True
+        cursor.execute("SELECT 1 FROM deleted_records WHERE table_name = ? LIMIT 1;", (table_name,))
         return cursor.fetchone() is not None
     except Exception:
         return False
+
+def _get_deleted_map(cursor):
+    result = {"loading_detention": [], "unloading_detention": [], "terminals": []}
+    try:
+        cursor.execute("SELECT id, table_name FROM deleted_records;")
+        for r in cursor.fetchall():
+            tbl = r["table_name"]
+            if tbl in result:
+                result[tbl].append(r["id"])
+    except Exception:
+        pass
+    return result
+
+def _is_deleted_tombstone(cursor, table_name, rec_id):
+    if not rec_id:
+        return False
+    cursor.execute("SELECT 1 FROM deleted_records WHERE id = ? AND table_name = ? LIMIT 1;", (rec_id, table_name))
+    return cursor.fetchone() is not None
+
+def _purge_deleted_rows(conn):
+    cursor = conn.cursor()
+    purged = 0
+    for tbl in ("loading_detention", "unloading_detention", "terminals"):
+        cursor.execute(f"DELETE FROM {tbl} WHERE id IN (SELECT id FROM deleted_records WHERE table_name = ?);", (tbl,))
+        purged += cursor.rowcount
+    if purged > 0:
+        conn.commit()
+    return purged
 
 def sync_backup(conn):
     with DB_LOCK:
@@ -244,6 +275,10 @@ def sync_backup(conn):
             terminals_rows = [dict(r) for r in cursor.fetchall()]
             if len(terminals_rows) > 0 or _table_has_user_delete(cursor, "terminals"):
                 atomic_write_json(os.path.join(BACKUP_DIR, "terminals_backup.json"), terminals_rows)
+
+            cursor.execute("SELECT id, table_name, deleted_at FROM deleted_records ORDER BY deleted_at ASC;")
+            deleted_rows = [dict(r) for r in cursor.fetchall()]
+            atomic_write_json(os.path.join(BACKUP_DIR, "deleted_backup.json"), deleted_rows)
 
             persist_db_snapshot(conn)
         except Exception as e:
@@ -274,7 +309,7 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Pragma", "no-cache")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Pin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -282,8 +317,22 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Pin")
         self.end_headers()
+
+    def _get_admin_pin(self, cursor):
+        try:
+            cursor.execute("SELECT value FROM app_settings WHERE key = 'admin_pin';")
+            row = cursor.fetchone()
+            if row and row["value"]:
+                return str(row["value"])
+        except Exception:
+            pass
+        return os.environ.get("ADMIN_PIN", "1234")
+
+    def _is_admin_authorized(self, cursor):
+        provided = self.headers.get("X-Admin-Pin", "")
+        return bool(provided) and provided == self._get_admin_pin(cursor)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -357,12 +406,18 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
 
             # Real-time Cross-Device Sync Status Check (Mobile & Desktop)
             elif path == "/api/sync-status":
+                deleted_map = _get_deleted_map(cursor)
                 self.send_json({
                     "version": DATA_VERSION,
                     "instanceId": INSTANCE_ID,
                     "persistentStorage": HAS_PERSISTENT_STORAGE,
+                    "deletedIds": deleted_map,
                     "serverTime": datetime.now().isoformat()
                 })
+
+            elif path == "/api/deleted":
+                cursor.execute("SELECT id, table_name as tableName, deleted_at as deletedAt FROM deleted_records ORDER BY deleted_at DESC;")
+                self.send_json([dict(r) for r in cursor.fetchall()])
 
             # Stats & Info
             elif path == "/api/stats":
@@ -424,7 +479,7 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
 
             # Settings
             elif path == "/api/settings":
-                cursor.execute("SELECT key, value FROM app_settings;")
+                cursor.execute("SELECT key, value FROM app_settings WHERE key != 'admin_pin';")
                 settings = {r["key"]: r["value"] for r in cursor.fetchall()}
                 self.send_json(settings)
 
@@ -436,14 +491,17 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                 load_rows = [dict(r) for r in cursor.fetchall()]
                 cursor.execute("SELECT * FROM unloading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
                 unload_rows = [dict(r) for r in cursor.fetchall()]
-                cursor.execute("SELECT key, value FROM app_settings;")
+                cursor.execute("SELECT key, value FROM app_settings WHERE key != 'admin_pin';")
                 settings_rows = {r["key"]: r["value"] for r in cursor.fetchall()}
+                cursor.execute("SELECT id, table_name, deleted_at FROM deleted_records ORDER BY deleted_at ASC;")
+                deleted_rows = [dict(r) for r in cursor.fetchall()]
                 self.send_json({
                     "version": "1.0",
                     "exportedAt": datetime.now().isoformat(),
                     "terminals": term_rows,
                     "loading": load_rows,
                     "unloading": unload_rows,
+                    "deleted": deleted_rows,
                     "settings": settings_rows
                 })
 
@@ -493,8 +551,33 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
             cursor = conn.cursor()
 
             try:
-                if path == "/api/terminals":
+                if path == "/api/admin/verify":
+                    pin = str(body.get("pin", ""))
+                    if pin == self._get_admin_pin(cursor):
+                        self.send_json({"valid": True})
+                    else:
+                        self.send_json({"valid": False, "error": "Invalid Admin PIN"}, 403)
+
+                elif path == "/api/admin/change-pin":
+                    curr = str(body.get("currentPin", "")) or self.headers.get("X-Admin-Pin", "")
+                    new_pin = str(body.get("newPin", "")).strip()
+                    if curr != self._get_admin_pin(cursor):
+                        self.send_json({"error": "Current Admin PIN is incorrect"}, 403)
+                        return
+                    if len(new_pin) < 4:
+                        self.send_json({"error": "New Admin PIN must be at least 4 characters"}, 400)
+                        return
+                    cursor.execute("INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('admin_pin', ?, CURRENT_TIMESTAMP);", (new_pin,))
+                    conn.commit()
+                    persist_db_snapshot(conn)
+                    log_activity("ADMIN", "app_settings", "ADMIN_PIN", "Admin PIN updated")
+                    self.send_json({"success": True})
+
+                elif path == "/api/terminals":
                     new_id = body.get("id") or next_record_id("TERM")
+                    if _is_deleted_tombstone(cursor, "terminals", new_id):
+                        self.send_json({"error": "Terminal was deleted by Admin", "deleted": True}, 410)
+                        return
                     cursor.execute("SELECT COALESCE(MAX(s_no), 0) + 1 FROM terminals;")
                     s_no = body.get("sNo") or cursor.fetchone()[0]
 
@@ -525,6 +608,9 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                         self.send_json({"error": "Station is required"}, 400)
                         return
                     new_id = body.get("id") or next_record_id("LD")
+                    if _is_deleted_tombstone(cursor, "loading_detention", new_id):
+                        self.send_json({"error": "Record was deleted by Admin", "deleted": True}, 410)
+                        return
                     cursor.execute("""
                     INSERT INTO loading_detention (
                         id, s_no, station, arrl_time, placement_time, release_time,
@@ -560,6 +646,9 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                         self.send_json({"error": "Station is required"}, 400)
                         return
                     new_id = body.get("id") or next_record_id("UD")
+                    if _is_deleted_tombstone(cursor, "unloading_detention", new_id):
+                        self.send_json({"error": "Record was deleted by Admin", "deleted": True}, 410)
+                        return
                     cursor.execute("""
                     INSERT INTO unloading_detention (
                         id, s_no, station, arrl_time, placement_time, release_time,
@@ -591,14 +680,19 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
 
                 elif path == "/api/settings":
                     for k, v in body.items():
+                        if k == "admin_pin":
+                            continue
                         cursor.execute("INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP);", (k, str(v)))
                     conn.commit()
                     bump_data_version()
                     persist_db_snapshot(conn)
-                    log_activity("UPDATE", "app_settings", "SETTINGS", f"Updated settings: {list(body.keys())}", body)
+                    log_activity("UPDATE", "app_settings", "SETTINGS", f"Updated settings: {[k for k in body.keys() if k != 'admin_pin']}", {k: v for k, v in body.items() if k != "admin_pin"})
                     self.send_json({"success": True, "version": DATA_VERSION})
 
                 elif path == "/api/reset":
+                    if not self._is_admin_authorized(cursor):
+                        self.send_json({"error": "Admin Mode required to reset database"}, 403)
+                        return
                     # STRICT SAFETY GUARD: Must send {"confirm": "CONFIRM RESET"}
                     if body.get("confirm") != "CONFIRM RESET":
                         logger.warning("RESET API rejected: missing {'confirm': 'CONFIRM RESET'}")
@@ -642,10 +736,23 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
 
                 elif path == "/api/sync-cache":
                     # Resilient Cache Sync: Allows browser or mobile client to restore missing records
+                    # while strictly honoring deleted_records tombstones so deleted items never reflect again!
                     cached_loading = body.get("loading", [])
                     cached_unloading = body.get("unloading", [])
+                    deleted_tombstones = body.get("deletedTombstones", {})
                     restored_loading = 0
                     restored_unloading = 0
+                    tombstones_applied = 0
+
+                    if self._is_admin_authorized(cursor) and isinstance(deleted_tombstones, dict):
+                        for tbl_name in ("loading_detention", "unloading_detention", "terminals"):
+                            ids_list = deleted_tombstones.get(tbl_name, [])
+                            if isinstance(ids_list, list):
+                                for tid in ids_list:
+                                    if tid:
+                                        cursor.execute("INSERT OR IGNORE INTO deleted_records (id, table_name) VALUES (?, ?);", (str(tid), tbl_name))
+                                        cursor.execute(f"DELETE FROM {tbl_name} WHERE id = ?;", (str(tid),))
+                                        tombstones_applied += cursor.rowcount
 
                     if cached_loading and isinstance(cached_loading, list):
                         for item in cached_loading:
@@ -653,6 +760,8 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                             if not station:
                                 continue
                             rid = item.get("id") or next_record_id("LD")
+                            if _is_deleted_tombstone(cursor, "loading_detention", rid):
+                                continue
                             cursor.execute("""
                             INSERT OR IGNORE INTO loading_detention (
                                 id, s_no, station, arrl_time, placement_time, release_time,
@@ -675,6 +784,8 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                             if not station:
                                 continue
                             rid = item.get("id") or next_record_id("UD")
+                            if _is_deleted_tombstone(cursor, "unloading_detention", rid):
+                                continue
                             cursor.execute("""
                             INSERT OR IGNORE INTO unloading_detention (
                                 id, s_no, station, arrl_time, placement_time, release_time,
@@ -691,14 +802,14 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                             if cursor.rowcount > 0:
                                 restored_unloading += 1
 
-                    if restored_loading > 0 or restored_unloading > 0:
-                        msg = f"Restored {restored_loading} loading and {restored_unloading} unloading records from client cache."
+                    if restored_loading > 0 or restored_unloading > 0 or tombstones_applied > 0:
+                        msg = f"Cache sync: restored {restored_loading} loading, {restored_unloading} unloading; enforced {tombstones_applied} deletions."
                         cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('SYNC', 'CACHE_RESTORE', 'CLIENT', ?);", (msg,))
                         conn.commit()
                         sync_backup(conn)
                         log_activity("SYNC", "CACHE_RESTORE", "CLIENT", msg)
 
-                    self.send_json({"success": True, "version": DATA_VERSION, "restoredLoading": restored_loading, "restoredUnloading": restored_unloading})
+                    self.send_json({"success": True, "version": DATA_VERSION, "deletedIds": _get_deleted_map(cursor), "restoredLoading": restored_loading, "restoredUnloading": restored_unloading})
 
                 else:
                     self.send_json({"error": "Unknown POST endpoint"}, 404)
@@ -803,23 +914,30 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                     }
 
                     if resource in tbl_map:
+                        if not self._is_admin_authorized(cursor):
+                            self.send_json({"error": "Admin Mode required to permanently delete records"}, 403)
+                            return
+
                         tbl = tbl_map[resource]
 
                         cursor.execute(f"SELECT * FROM {tbl} WHERE id = ?;", (rec_id,))
                         row = cursor.fetchone()
                         snapshot = dict(row) if row else {}
 
+                        cursor.execute("INSERT OR IGNORE INTO deleted_records (id, table_name) VALUES (?, ?);", (rec_id, tbl))
                         cursor.execute(f"DELETE FROM {tbl} WHERE id = ?;", (rec_id,))
-                        if cursor.rowcount == 0:
-                            self.send_json({"error": "Record not found"}, 404)
+                        if cursor.rowcount == 0 and not row:
+                            conn.commit()
+                            sync_backup(conn)
+                            self.send_json({"success": True, "id": rec_id, "alreadyDeleted": True, "version": DATA_VERSION, "deletedIds": _get_deleted_map(cursor)})
                             return
-                        details = f"Deleted record snapshot: {snapshot}"
+                        details = f"ADMIN permanently deleted record snapshot: {snapshot}"
                         cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('DELETE', ?, ?, ?);",
                                        (tbl, rec_id, details))
                         conn.commit()
                         sync_backup(conn)
                         log_activity("DELETE", tbl, rec_id, details, snapshot)
-                        self.send_json({"success": True, "id": rec_id, "version": DATA_VERSION})
+                        self.send_json({"success": True, "id": rec_id, "version": DATA_VERSION, "deletedIds": _get_deleted_map(cursor)})
                     else:
                         self.send_json({"error": "Unknown resource"}, 404)
                 else:
@@ -904,6 +1022,22 @@ def prepare_database():
         c = conn.cursor()
         restored_any = False
 
+        # Re-seed tombstones from deleted_backup.json if present and purge any stale rows
+        del_bk_file = os.path.join(BACKUP_DIR, "deleted_backup.json")
+        if os.path.exists(del_bk_file) and os.path.getsize(del_bk_file) > 2:
+            try:
+                with open(del_bk_file, "r", encoding="utf-8") as df:
+                    del_items = json.load(df)
+                for d in del_items:
+                    if d.get("id") and d.get("table_name"):
+                        c.execute("INSERT OR IGNORE INTO deleted_records (id, table_name) VALUES (?, ?);", (d["id"], d["table_name"]))
+                conn.commit()
+            except Exception as dex:
+                print(f"[STORAGE WARNING] Could not load deleted_backup.json: {dex}")
+
+        if _purge_deleted_rows(conn) > 0:
+            restored_any = True
+
         c.execute("SELECT COUNT(*) FROM loading_detention;")
         load_count = c.fetchone()[0]
         if load_count == 0 and not _table_has_user_delete(c, "loading_detention"):
@@ -936,6 +1070,7 @@ def prepare_database():
                             item.get("remarks", "")
                         ))
                     conn.commit()
+                    _purge_deleted_rows(conn)
                     restored_any = True
                     log_activity("RESTORE", "loading_detention", "SYSTEM", f"Auto-restored {len(items)} records from {os.path.basename(source_file)}")
                     print(f"[SAFETY RESTORE] Successfully restored {len(items)} loading detention records.")

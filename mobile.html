@@ -460,6 +460,7 @@
         <span>Railway Detention Manager</span>
       </div>
       <div class="title-bar-controls">
+        <button class="title-btn" id="mobileAdminBtn" onclick="openMobileAdminModal()" style="width: auto; padding: 0 6px;" title="Admin Mode">🔒 Admin</button>
         <button class="title-btn" onclick="location.reload()">↺</button>
         <button class="title-btn" onclick="window.scrollTo(0,0)">_</button>
       </div>
@@ -769,14 +770,56 @@
             <button type="submit" class="win-btn win-btn-primary" style="flex: 2;">
               💾 Update Record
             </button>
-            <button type="button" class="win-btn win-btn-danger" style="flex: 1;" onclick="handleDeleteRecord()">
-              🗑️ Delete
+            <button type="button" id="mobileEditDeleteBtn" class="win-btn win-btn-danger" style="flex: 1;" onclick="handleDeleteRecord()">
+              🔒 Delete
             </button>
             <button type="button" class="win-btn" style="flex: 1;" onclick="closeEditModal()">
               Cancel
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================================================
+       MODAL DIALOG: ADMIN MODE
+       ============================================================ -->
+  <div id="mobileAdminModal" class="modal-overlay">
+    <div class="modal-dialog">
+      <div class="title-bar">
+        <div class="title-bar-text">🔐 Admin Mode Control</div>
+        <div class="title-bar-controls">
+          <button class="title-btn" onclick="closeMobileAdminModal()">X</button>
+        </div>
+      </div>
+      <div class="window-body">
+        <div id="mobileAdminUnlockPanel">
+          <p style="font-size: 12px; margin-bottom: 8px;">
+            Enter <strong>Admin PIN</strong> (Default: <code>1234</code>) to enable permanent deletion. Deleted records are stored permanently and never reflect again.
+          </p>
+          <form onsubmit="submitMobileAdminUnlock(event)">
+            <div class="form-group">
+              <label class="form-label">Admin PIN:</label>
+              <input type="password" id="mobileAdminPinInput" class="form-input" required placeholder="Enter Admin PIN" autocomplete="off">
+            </div>
+            <div id="mobileAdminErr" style="color: #c00000; font-size: 11px; margin-bottom: 8px; display: none;"></div>
+            <div style="display: flex; gap: 6px;">
+              <button type="submit" class="win-btn win-btn-primary" style="flex: 2;">🔓 Unlock Admin</button>
+              <button type="button" class="win-btn" style="flex: 1;" onclick="closeMobileAdminModal()">Cancel</button>
+            </div>
+          </form>
+        </div>
+        <div id="mobileAdminActivePanel" style="display: none;">
+          <div style="background: #d4edda; border: 2px solid #28a745; color: #155724; padding: 8px; font-size: 12px; margin-bottom: 10px;">
+            <strong>🔓 ADMIN MODE ACTIVE</strong><br>
+            Permanent delete is enabled. Deleted tombstones tracked: <strong id="mobileDeletedCount">0</strong>.
+          </div>
+          <div style="display: flex; gap: 6px;">
+            <button type="button" class="win-btn win-btn-danger" style="flex: 1;" onclick="lockMobileAdmin()">🔒 Lock Admin</button>
+            <button type="button" class="win-btn" style="flex: 1;" onclick="closeMobileAdminModal()">Close</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -811,8 +854,155 @@
     let mobileHasPersistentStorage = true;
     let isMobileSyncing = false;
 
+    // Admin Mode & Permanent Tombstones
+    let mobileAdminPin = sessionStorage.getItem('mobile_admin_pin') || '';
+    let isMobileAdmin = Boolean(mobileAdminPin);
+    let pendingMobileAdminAction = null;
+    let mobileDeletedTombstones = loadMobileTombstones();
+
+    function loadMobileTombstones() {
+      try {
+        const raw = JSON.parse(localStorage.getItem('mobile_deleted_tombstones_v1') || '{}');
+        return {
+          loading_detention: Array.isArray(raw.loading_detention) ? raw.loading_detention : [],
+          unloading_detention: Array.isArray(raw.unloading_detention) ? raw.unloading_detention : [],
+          terminals: Array.isArray(raw.terminals) ? raw.terminals : []
+        };
+      } catch (e) {
+        return { loading_detention: [], unloading_detention: [], terminals: [] };
+      }
+    }
+
+    function saveMobileTombstones() {
+      try {
+        localStorage.setItem('mobile_deleted_tombstones_v1', JSON.stringify(mobileDeletedTombstones));
+      } catch (e) {}
+    }
+
+    function pruneMobileDeletedState() {
+      const delL = new Set(mobileDeletedTombstones.loading_detention);
+      const delU = new Set(mobileDeletedTombstones.unloading_detention);
+      if (delL.size > 0) loadingRecords = loadingRecords.filter(r => !delL.has(r.id));
+      if (delU.size > 0) unloadingRecords = unloadingRecords.filter(r => !delU.has(r.id));
+      try {
+        const q = JSON.parse(localStorage.getItem('mobile_offline_queue') || '[]');
+        if (q.length > 0) {
+          const fq = q.filter(item => {
+            const id = item.id || (item.payload && item.payload.id);
+            if (!id) return true;
+            return item.type === 'loading' ? !delL.has(id) : !delU.has(id);
+          });
+          if (fq.length !== q.length) localStorage.setItem('mobile_offline_queue', JSON.stringify(fq));
+        }
+      } catch (e) {}
+    }
+
+    function mergeMobileTombstones(serverMap) {
+      if (!serverMap || typeof serverMap !== 'object') return;
+      for (const tbl of ['loading_detention', 'unloading_detention', 'terminals']) {
+        const incoming = Array.isArray(serverMap[tbl]) ? serverMap[tbl] : [];
+        mobileDeletedTombstones[tbl] = Array.from(new Set([...(mobileDeletedTombstones[tbl] || []), ...incoming]));
+      }
+      saveMobileTombstones();
+      pruneMobileDeletedState();
+      updateMobileAdminUI();
+    }
+
+    function addMobileTombstone(tbl, id) {
+      if (!id || !mobileDeletedTombstones[tbl]) return;
+      if (!mobileDeletedTombstones[tbl].includes(id)) {
+        mobileDeletedTombstones[tbl].push(id);
+        saveMobileTombstones();
+      }
+      pruneMobileDeletedState();
+      updateMobileAdminUI();
+    }
+
+    function updateMobileAdminUI() {
+      const btn = document.getElementById('mobileAdminBtn');
+      const delBtn = document.getElementById('mobileEditDeleteBtn');
+      const cnt = document.getElementById('mobileDeletedCount');
+      const uPanel = document.getElementById('mobileAdminUnlockPanel');
+      const aPanel = document.getElementById('mobileAdminActivePanel');
+      if (btn) {
+        btn.textContent = isMobileAdmin ? '🔓 Admin' : '🔒 Admin';
+        btn.style.background = isMobileAdmin ? '#d4edda' : '';
+      }
+      if (delBtn) {
+        delBtn.textContent = isMobileAdmin ? '🗑️ Delete' : '🔒 Delete';
+      }
+      if (cnt) {
+        cnt.textContent = (mobileDeletedTombstones.loading_detention?.length || 0)
+          + (mobileDeletedTombstones.unloading_detention?.length || 0)
+          + (mobileDeletedTombstones.terminals?.length || 0);
+      }
+      if (uPanel && aPanel) {
+        uPanel.style.display = isMobileAdmin ? 'none' : 'block';
+        aPanel.style.display = isMobileAdmin ? 'block' : 'none';
+      }
+    }
+
+    function openMobileAdminModal(afterUnlock = null) {
+      pendingMobileAdminAction = typeof afterUnlock === 'function' ? afterUnlock : null;
+      const err = document.getElementById('mobileAdminErr');
+      const inp = document.getElementById('mobileAdminPinInput');
+      if (err) { err.style.display = 'none'; err.textContent = ''; }
+      if (inp) inp.value = '';
+      updateMobileAdminUI();
+      document.getElementById('mobileAdminModal').style.display = 'flex';
+    }
+
+    function closeMobileAdminModal() {
+      document.getElementById('mobileAdminModal').style.display = 'none';
+    }
+
+    async function submitMobileAdminUnlock(e) {
+      e.preventDefault();
+      const inp = document.getElementById('mobileAdminPinInput');
+      const err = document.getElementById('mobileAdminErr');
+      const pin = inp ? inp.value.trim() : '';
+      if (!pin) return;
+      let valid = false;
+      try {
+        const res = await fetchWithTimeout(`${API_BASE}/api/admin/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin })
+        }, 6000);
+        valid = res.ok;
+      } catch (ex) {
+        valid = (pin === '1234');
+      }
+      if (!valid) {
+        if (err) { err.textContent = '❌ Invalid Admin PIN.'; err.style.display = 'block'; }
+        return;
+      }
+      mobileAdminPin = pin;
+      isMobileAdmin = true;
+      sessionStorage.setItem('mobile_admin_pin', pin);
+      updateMobileAdminUI();
+      closeMobileAdminModal();
+      showBanner('🔓 Admin Mode unlocked! Deletions are permanent.', true);
+      if (pendingMobileAdminAction) {
+        const fn = pendingMobileAdminAction;
+        pendingMobileAdminAction = null;
+        fn();
+      }
+    }
+
+    function lockMobileAdmin() {
+      mobileAdminPin = '';
+      isMobileAdmin = false;
+      pendingMobileAdminAction = null;
+      sessionStorage.removeItem('mobile_admin_pin');
+      updateMobileAdminUI();
+      closeMobileAdminModal();
+      showBanner('🔒 Admin Mode locked.', true);
+    }
+
     // Initialization
     window.addEventListener('DOMContentLoaded', async () => {
+      updateMobileAdminUI();
       await loadMasterStations();
       await refreshRecords();
       suggestNextSNo();
@@ -829,6 +1019,7 @@
         }
         const info = await res.json();
         mobileHasPersistentStorage = info.persistentStorage !== false;
+        if (info.deletedIds) mergeMobileTombstones(info.deletedIds);
 
         const q = JSON.parse(localStorage.getItem('mobile_offline_queue') || '[]');
         if (q.length > 0) {
@@ -976,28 +1167,40 @@
           currentMobileVersion = syncInfo.version;
           mobileInstanceId = syncInfo.instanceId || null;
           mobileHasPersistentStorage = syncInfo.persistentStorage !== false;
+          if (syncInfo.deletedIds) mergeMobileTombstones(syncInfo.deletedIds);
         }
 
         loadingRecords = Array.isArray(fetchedL) ? fetchedL : [];
         unloadingRecords = Array.isArray(fetchedU) ? fetchedU : [];
+        pruneMobileDeletedState();
 
         // Only restore cached entries if the server is running in ephemeral (non-persistent) mode
         if (!mobileHasPersistentStorage) {
           const cachedL = JSON.parse(localStorage.getItem('mobile_mirror_loading') || '[]');
           const cachedU = JSON.parse(localStorage.getItem('mobile_mirror_unloading') || '[]');
+          const delL = new Set(mobileDeletedTombstones.loading_detention);
+          const delU = new Set(mobileDeletedTombstones.unloading_detention);
           const srvLIds = new Set(loadingRecords.map(x => x.id));
           const srvUIds = new Set(unloadingRecords.map(x => x.id));
-          const missL = cachedL.filter(x => x && x.id && !srvLIds.has(x.id));
-          const missU = cachedU.filter(x => x && x.id && !srvUIds.has(x.id));
-          if (missL.length > 0 || missU.length > 0) {
+          const missL = cachedL.filter(x => x && x.id && !srvLIds.has(x.id) && !delL.has(x.id));
+          const missU = cachedU.filter(x => x && x.id && !srvUIds.has(x.id) && !delU.has(x.id));
+          const hasTombstones = mobileDeletedTombstones.loading_detention.length > 0 || mobileDeletedTombstones.unloading_detention.length > 0;
+          if (missL.length > 0 || missU.length > 0 || (isMobileAdmin && hasTombstones)) {
             loadingRecords = [...loadingRecords, ...missL];
             unloadingRecords = [...unloadingRecords, ...missU];
+            const headers = { 'Content-Type': 'application/json' };
+            if (isMobileAdmin && mobileAdminPin) headers['X-Admin-Pin'] = mobileAdminPin;
             const syncResp = await fetchWithTimeout(`${API_BASE}/api/sync-cache`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ loading: loadingRecords, unloading: unloadingRecords })
+              headers,
+              body: JSON.stringify({
+                loading: loadingRecords,
+                unloading: unloadingRecords,
+                deletedTombstones: isMobileAdmin ? mobileDeletedTombstones : undefined
+              })
             }, 8000).then(r => r.ok ? r.json() : null).catch(() => null);
             if (syncResp && syncResp.version) currentMobileVersion = syncResp.version;
+            if (syncResp && syncResp.deletedIds) mergeMobileTombstones(syncResp.deletedIds);
           }
         }
 
@@ -1059,7 +1262,7 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(item.payload)
           }, 8000);
-          if (!res.ok) remaining.push(item);
+          if (!res.ok && res.status !== 410) remaining.push(item);
         } catch (e) {
           remaining.push(item);
         }
@@ -1374,28 +1577,43 @@
       }
     }
 
-    // Delete Record (DELETE)
+    // Delete Record (DELETE - Admin Mode Only, Permanent Tombstone)
     async function handleDeleteRecord() {
+      if (!isMobileAdmin) {
+        openMobileAdminModal(() => handleDeleteRecord());
+        return;
+      }
+
       const recId = document.getElementById('editRecordId').value;
       const recType = document.getElementById('editRecordType').value;
       const sNo = document.getElementById('editSNo').value;
       const station = document.getElementById('editStation').value;
+      const tblName = recType === 'loading' ? 'loading_detention' : 'unloading_detention';
 
-      if (!confirm(`Are you sure you want to permanently delete record #${sNo} (${station})?`)) {
+      if (!confirm(`ADMIN PERMANENT DELETE:\n\nDelete record #${sNo} (${station}) permanently? It will never reflect again.`)) {
         return;
       }
 
       const endpoint = recType === 'loading' ? `/api/loading/${recId}` : `/api/unloading/${recId}`;
       try {
         const res = await fetchWithTimeout(`${API_BASE}${endpoint}`, {
-          method: 'DELETE'
+          method: 'DELETE',
+          headers: { 'X-Admin-Pin': mobileAdminPin }
         }, 8000);
+
+        if (res.status === 403) {
+          alert('❌ Invalid or expired Admin PIN. Please unlock Admin Mode again.');
+          lockMobileAdmin();
+          return;
+        }
 
         if (res.ok) {
           const data = await res.json().catch(() => ({}));
           if (data.version) currentMobileVersion = data.version;
+          if (data.deletedIds) mergeMobileTombstones(data.deletedIds);
+          addMobileTombstone(tblName, recId);
           closeEditModal();
-          showBanner(`Record #${sNo} was deleted.`, true);
+          showBanner(`Record #${sNo} permanently deleted.`, true);
           await refreshRecords();
         } else {
           alert('Failed to delete record.');

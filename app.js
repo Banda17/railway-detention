@@ -15,7 +15,8 @@
 const STORAGE_KEYS = {
   TERMINALS: "win98_terminal_master_v3",
   LOADING: "win98_loading_detention_v3",
-  UNLOADING: "win98_unloading_detention_v3"
+  UNLOADING: "win98_unloading_detention_v3",
+  DELETED: "win98_deleted_tombstones_v1"
 };
 
 const DEFAULT_YEAR = 2026;
@@ -24,6 +25,84 @@ let isServerMode = HAS_HTTP_ORIGIN;
 let hasLoadedFromServer = false;
 let serverInstanceId = null;
 let serverHasPersistentStorage = true;
+
+let adminPinSession = sessionStorage.getItem("win98_admin_pin") || "";
+let isAdminMode = Boolean(adminPinSession);
+let pendingAdminAction = null;
+let deletedTombstones = loadDeletedTombstones();
+
+function loadDeletedTombstones() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEYS.DELETED) || "{}");
+    return {
+      loading_detention: Array.isArray(raw.loading_detention) ? raw.loading_detention : [],
+      unloading_detention: Array.isArray(raw.unloading_detention) ? raw.unloading_detention : [],
+      terminals: Array.isArray(raw.terminals) ? raw.terminals : []
+    };
+  } catch (e) {
+    return { loading_detention: [], unloading_detention: [], terminals: [] };
+  }
+}
+
+function saveDeletedTombstones() {
+  try {
+    localStorage.setItem(STORAGE_KEYS.DELETED, JSON.stringify(deletedTombstones));
+  } catch (e) {}
+}
+
+function pruneDeletedFromClientState() {
+  const delLoad = new Set(deletedTombstones.loading_detention);
+  const delUnload = new Set(deletedTombstones.unloading_detention);
+  const delTerms = new Set(deletedTombstones.terminals);
+
+  if (Array.isArray(loadingData) && delLoad.size > 0) {
+    loadingData = loadingData.filter(r => !delLoad.has(r.id));
+  }
+  if (Array.isArray(unloadingData) && delUnload.size > 0) {
+    unloadingData = unloadingData.filter(r => !delUnload.has(r.id));
+  }
+  if (Array.isArray(terminals) && delTerms.size > 0) {
+    terminals = terminals.filter(t => !delTerms.has(t.id));
+  }
+
+  try {
+    const q = JSON.parse(localStorage.getItem("win98_offline_queue") || "[]");
+    if (q.length > 0) {
+      const filteredQ = q.filter(item => {
+        const id = item.id || (item.payload && item.payload.id);
+        if (!id) return true;
+        if (item.type === "loading") return !delLoad.has(id);
+        if (item.type === "unloading") return !delUnload.has(id);
+        return true;
+      });
+      if (filteredQ.length !== q.length) {
+        localStorage.setItem("win98_offline_queue", JSON.stringify(filteredQ));
+      }
+    }
+  } catch (e) {}
+}
+
+function mergeDeletedTombstones(serverMap) {
+  if (!serverMap || typeof serverMap !== "object") return;
+  for (const tbl of ["loading_detention", "unloading_detention", "terminals"]) {
+    const incoming = Array.isArray(serverMap[tbl]) ? serverMap[tbl] : [];
+    const merged = new Set([...(deletedTombstones[tbl] || []), ...incoming]);
+    deletedTombstones[tbl] = Array.from(merged);
+  }
+  saveDeletedTombstones();
+  pruneDeletedFromClientState();
+  updateAdminUI();
+}
+
+function addDeletedTombstone(tbl, id) {
+  if (!id || !deletedTombstones[tbl]) return;
+  if (!deletedTombstones[tbl].includes(id)) {
+    deletedTombstones[tbl].push(id);
+    saveDeletedTombstones();
+  }
+  pruneDeletedFromClientState();
+  updateAdminUI();
+}
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
@@ -389,8 +468,153 @@ function updateLiveDetentionCalc() {
 // APP INITIALIZATION & SQLITE REST API INTEGRATION
 // ==========================================================================
 
+function updateAdminUI() {
+  const btn = document.getElementById("btn-admin-mode");
+  const icon = document.getElementById("admin-mode-icon");
+  const txt = document.getElementById("admin-mode-text");
+  const delCount = document.getElementById("admin-deleted-count");
+  const unlockPanel = document.getElementById("admin-unlock-panel");
+  const activePanel = document.getElementById("admin-active-panel");
+
+  if (icon) icon.textContent = isAdminMode ? "🔓" : "🔒";
+  if (txt) txt.textContent = isAdminMode ? "Admin: ON" : "Admin: OFF";
+  if (btn) {
+    btn.style.background = isAdminMode ? "#dcfce7" : "";
+    btn.style.color = isAdminMode ? "#166534" : "";
+    btn.title = isAdminMode
+      ? "Admin Mode ACTIVE: Deletions are permanent and never reflect again"
+      : "Admin Mode OFF: Click to unlock permanent delete & reset";
+  }
+  if (delCount) {
+    const totalDel = (deletedTombstones.loading_detention?.length || 0)
+      + (deletedTombstones.unloading_detention?.length || 0)
+      + (deletedTombstones.terminals?.length || 0);
+    delCount.textContent = totalDel;
+  }
+  if (unlockPanel && activePanel) {
+    unlockPanel.style.display = isAdminMode ? "none" : "block";
+    activePanel.style.display = isAdminMode ? "block" : "none";
+  }
+}
+
+function openAdminModal(afterUnlockAction = null) {
+  sound.click();
+  pendingAdminAction = typeof afterUnlockAction === "function" ? afterUnlockAction : null;
+  const errEl = document.getElementById("admin-unlock-error");
+  const pinMsg = document.getElementById("admin-pin-msg");
+  const pinInput = document.getElementById("admin-pin-input");
+  if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+  if (pinMsg) { pinMsg.style.display = "none"; pinMsg.textContent = ""; }
+  if (pinInput) pinInput.value = "";
+  updateAdminUI();
+  document.getElementById("admin-modal").classList.add("open");
+  if (!isAdminMode && pinInput) {
+    setTimeout(() => pinInput.focus(), 50);
+  }
+}
+
+async function submitAdminUnlock(event) {
+  event.preventDefault();
+  sound.click();
+  const pinInput = document.getElementById("admin-pin-input");
+  const errEl = document.getElementById("admin-unlock-error");
+  const pin = pinInput ? pinInput.value.trim() : "";
+  if (!pin) return;
+
+  let valid = false;
+  if (HAS_HTTP_ORIGIN) {
+    try {
+      const res = await fetchWithTimeout("/api/admin/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin })
+      }, 6000);
+      valid = res.ok;
+    } catch (e) {
+      valid = (pin === "1234");
+    }
+  } else {
+    valid = (pin === "1234");
+  }
+
+  if (!valid) {
+    if (errEl) {
+      errEl.textContent = "❌ Incorrect Admin PIN. Please try again.";
+      errEl.style.display = "block";
+    }
+    sound.alert();
+    return;
+  }
+
+  adminPinSession = pin;
+  isAdminMode = true;
+  sessionStorage.setItem("win98_admin_pin", pin);
+  updateAdminUI();
+  closeModal("admin-modal");
+  recordClientActivity("ADMIN", "Admin Mode unlocked.");
+  sound.alert();
+
+  if (pendingAdminAction) {
+    const fn = pendingAdminAction;
+    pendingAdminAction = null;
+    fn();
+  }
+}
+
+function lockAdminMode() {
+  sound.click();
+  adminPinSession = "";
+  isAdminMode = false;
+  pendingAdminAction = null;
+  sessionStorage.removeItem("win98_admin_pin");
+  updateAdminUI();
+  closeModal("admin-modal");
+  recordClientActivity("ADMIN", "Admin Mode locked.");
+}
+
+async function submitChangeAdminPin(event) {
+  event.preventDefault();
+  sound.click();
+  const newPinEl = document.getElementById("admin-new-pin");
+  const msgEl = document.getElementById("admin-pin-msg");
+  const newPin = newPinEl ? newPinEl.value.trim() : "";
+  if (newPin.length < 4) return;
+
+  try {
+    const res = await fetchWithTimeout("/api/admin/change-pin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Pin": adminPinSession },
+      body: JSON.stringify({ currentPin: adminPinSession, newPin })
+    }, 6000);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (msgEl) {
+        msgEl.style.color = "#c00000";
+        msgEl.textContent = "❌ " + (data.error || "Could not update PIN");
+        msgEl.style.display = "block";
+      }
+      return;
+    }
+    adminPinSession = newPin;
+    sessionStorage.setItem("win98_admin_pin", newPin);
+    if (newPinEl) newPinEl.value = "";
+    if (msgEl) {
+      msgEl.style.color = "#059669";
+      msgEl.textContent = "✅ Admin PIN updated successfully!";
+      msgEl.style.display = "block";
+    }
+  } catch (e) {
+    if (msgEl) {
+      msgEl.style.color = "#c00000";
+      msgEl.textContent = "❌ Network error updating PIN";
+      msgEl.style.display = "block";
+    }
+  }
+}
+
 function initApp() {
   loadSelectionColor();
+  updateAdminUI();
   setupEventListeners();
   loadAllData();
   startClock();
@@ -434,6 +658,9 @@ async function checkServerSync(silent = true) {
     const info = await res.json();
     isServerMode = true;
     serverHasPersistentStorage = info.persistentStorage !== false;
+    if (info.deletedIds) {
+      mergeDeletedTombstones(info.deletedIds);
+    }
 
     const pendingOffline = JSON.parse(localStorage.getItem("win98_offline_queue") || "[]").length > 0;
     if (pendingOffline) {
@@ -485,6 +712,7 @@ async function silentReloadData() {
     if (unloadRes && Array.isArray(unloadRes)) unloadingData = unloadRes;
     if (termRes && Array.isArray(termRes)) terminals = termRes;
 
+    pruneDeletedFromClientState();
     saveAllData(true);
 
     // Only update view if user is not actively typing in modal
@@ -598,34 +826,52 @@ async function loadAllData() {
         currentDataVersion = syncRes.version;
         serverInstanceId = syncRes.instanceId || null;
         serverHasPersistentStorage = syncRes.persistentStorage !== false;
+        if (syncRes.deletedIds) {
+          mergeDeletedTombstones(syncRes.deletedIds);
+        }
       }
 
-      // DATA RECOVERY GUARD (only when server lacks persistent volume OR returned completely empty on non-reset boot):
-      // When persistentStorage is true (local PC or mounted /mnt/data), server DB is authoritative so deletions stick!
+      pruneDeletedFromClientState();
+
+      // DATA RECOVERY GUARD (only when server lacks persistent volume):
+      // Deleted IDs in deletedTombstones are strictly excluded so deleted items never reflect again!
       let needReSync = false;
       if (!serverHasPersistentStorage) {
+        const delLoad = new Set(deletedTombstones.loading_detention);
+        const delUnload = new Set(deletedTombstones.unloading_detention);
         const serverLoadIds = new Set(loadingData.map(x => x.id));
-        const missingLoading = cachedLoading.filter(x => x && x.id && !serverLoadIds.has(x.id));
+        const missingLoading = cachedLoading.filter(x => x && x.id && !serverLoadIds.has(x.id) && !delLoad.has(x.id));
         if (missingLoading.length > 0 && !window._explicitResetConfirmed) {
           loadingData = [...loadingData, ...missingLoading];
           needReSync = true;
         }
         const serverUnloadIds = new Set(unloadingData.map(x => x.id));
-        const missingUnloading = cachedUnloading.filter(x => x && x.id && !serverUnloadIds.has(x.id));
+        const missingUnloading = cachedUnloading.filter(x => x && x.id && !serverUnloadIds.has(x.id) && !delUnload.has(x.id));
         if (missingUnloading.length > 0 && !window._explicitResetConfirmed) {
           unloadingData = [...unloadingData, ...missingUnloading];
+          needReSync = true;
+        }
+        const hasLocalTombstones = (deletedTombstones.loading_detention.length > 0 || deletedTombstones.unloading_detention.length > 0 || deletedTombstones.terminals.length > 0);
+        if (isAdminMode && hasLocalTombstones && !window._explicitResetConfirmed) {
           needReSync = true;
         }
       }
 
       if (needReSync) {
+        const headers = { "Content-Type": "application/json" };
+        if (isAdminMode && adminPinSession) headers["X-Admin-Pin"] = adminPinSession;
         const syncResp = await fetchWithTimeout("/api/sync-cache", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ loading: loadingData, unloading: unloadingData })
+          headers,
+          body: JSON.stringify({
+            loading: loadingData,
+            unloading: unloadingData,
+            deletedTombstones: isAdminMode ? deletedTombstones : undefined
+          })
         }, 8000).then(r => r.ok ? r.json() : null).catch(() => null);
         if (syncResp && syncResp.version) currentDataVersion = syncResp.version;
-        recordClientActivity("RESTORE", `Auto-restored ${loadingData.length} loading and ${unloadingData.length} unloading records to ephemeral server.`);
+        if (syncResp && syncResp.deletedIds) mergeDeletedTombstones(syncResp.deletedIds);
+        recordClientActivity("RESTORE", `Auto-synced ${loadingData.length} loading and ${unloadingData.length} unloading records with tombstones.`);
       }
 
       if (setRes && setRes.theme_selected_color) {
@@ -719,7 +965,7 @@ async function syncOfflineRecordsToServer() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(item.payload)
         }, 8000);
-        if (!res.ok) {
+        if (!res.ok && res.status !== 410) {
           remaining.push(item);
         }
       } catch (err) {
@@ -738,6 +984,11 @@ async function syncOfflineRecordsToServer() {
 }
 
 async function resetToDefault() {
+  if (!isAdminMode) {
+    openAdminModal(() => resetToDefault());
+    return;
+  }
+
   const code = prompt("⚠️ DANGER: You are about to wipe and re-seed all detention tables!\n\nTo confirm, type 'CONFIRM RESET' below:");
   if (code !== "CONFIRM RESET") {
     alert("Reset cancelled. Your data was NOT modified.");
@@ -745,16 +996,23 @@ async function resetToDefault() {
   }
 
   window._explicitResetConfirmed = true;
-  recordClientActivity("RESET", "User executed CONFIRM RESET.");
+  recordClientActivity("RESET", "Admin executed CONFIRM RESET.");
 
   if (isServerMode) {
     try {
-      const res = await fetch("/api/reset", {
+      const res = await fetchWithTimeout("/api/reset", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Admin-Pin": adminPinSession },
         body: JSON.stringify({ confirm: "CONFIRM RESET" })
-      });
+      }, 8000);
       const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || "Reset rejected by server.");
+        return;
+      }
+      deletedTombstones = { loading_detention: [], unloading_detention: [], terminals: [] };
+      saveDeletedTombstones();
+      updateAdminUI();
       alert(data.message || "Database reset completed.");
       await loadAllData();
       sound.alert();
@@ -1537,6 +1795,11 @@ function confirmDelete(id) {
   const targetId = id || selectedId;
   if (!targetId) return;
 
+  if (!isAdminMode) {
+    openAdminModal(() => confirmDelete(targetId));
+    return;
+  }
+
   pendingDeleteId = targetId;
 
   if (activeTab === "master") {
@@ -1556,40 +1819,56 @@ function confirmDelete(id) {
 
 async function executeDelete() {
   if (!pendingDeleteId) return;
+  if (!isAdminMode) {
+    closeModal("delete-modal");
+    openAdminModal(() => confirmDelete(pendingDeleteId));
+    return;
+  }
+
+  const tblMap = { master: "terminals", loading: "loading_detention", unloading: "unloading_detention" };
+  const tblName = tblMap[activeTab];
+  const delId = pendingDeleteId;
 
   if (HAS_HTTP_ORIGIN && isServerMode) {
     let endpoint = "";
-    if (activeTab === "master") endpoint = `/api/terminals/${pendingDeleteId}`;
-    else if (activeTab === "loading") endpoint = `/api/loading/${pendingDeleteId}`;
-    else if (activeTab === "unloading") endpoint = `/api/unloading/${pendingDeleteId}`;
+    if (activeTab === "master") endpoint = `/api/terminals/${delId}`;
+    else if (activeTab === "loading") endpoint = `/api/loading/${delId}`;
+    else if (activeTab === "unloading") endpoint = `/api/unloading/${delId}`;
 
     try {
-      const delRes = await fetchWithTimeout(endpoint, { method: "DELETE" }, 8000);
+      const delRes = await fetchWithTimeout(endpoint, {
+        method: "DELETE",
+        headers: { "X-Admin-Pin": adminPinSession }
+      }, 8000);
+      if (delRes.status === 403) {
+        alert("❌ Admin PIN expired or invalid. Please unlock Admin Mode again.");
+        lockAdminMode();
+        closeModal("delete-modal");
+        return;
+      }
       if (delRes.ok) {
         const delData = await delRes.json().catch(() => ({}));
         if (delData.version) currentDataVersion = delData.version;
-        recordClientActivity("DELETE", `Deleted ${activeTab.toUpperCase()} record ID=${pendingDeleteId}`);
+        if (delData.deletedIds) mergeDeletedTombstones(delData.deletedIds);
+        addDeletedTombstone(tblName, delId);
+        recordClientActivity("DELETE", `ADMIN permanently deleted ${activeTab.toUpperCase()} record ID=${delId}`);
       }
     } catch (e) {
       console.warn("Delete failed on server:", e);
     }
-    if (selectedId === pendingDeleteId) selectedId = null;
+    if (selectedId === delId) selectedId = null;
     pendingDeleteId = null;
     await loadAllData();
   } else {
+    addDeletedTombstone(tblName, delId);
     if (activeTab === "master") {
-      terminals = terminals.filter(t => t.id !== pendingDeleteId);
       terminals.forEach((t, i) => t.sNo = i + 1);
-    } else if (activeTab === "loading") {
-      loadingData = loadingData.filter(d => d.id !== pendingDeleteId);
-    } else if (activeTab === "unloading") {
-      unloadingData = unloadingData.filter(d => d.id !== pendingDeleteId);
     }
 
-    if (selectedId === pendingDeleteId) selectedId = null;
+    if (selectedId === delId) selectedId = null;
     pendingDeleteId = null;
 
-    saveAllData();
+    saveAllData(true);
     populateTerminalDataList();
     renderActiveTab();
   }

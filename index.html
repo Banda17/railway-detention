@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Railway Terminal Detention Management System — Windows 98 Edition</title>
-  <link rel="stylesheet" href="style.css?v=20261208">
+  <link rel="stylesheet" href="style.css?v=20261209">
 </head>
 <body>
 
@@ -115,6 +115,10 @@
 
         <button class="button-border toolbar-btn" id="btn-live-sync" onclick="forceManualSync()" title="Real-time live sync with mobile phone and cloud (Auto-syncs every 3.5s)">
           <span id="sync-indicator-dot" style="color: #059669; font-size: 11px;">●</span> <strong id="sync-status-text">Live Synced</strong>
+        </button>
+
+        <button class="button-border toolbar-btn" id="btn-admin-mode" onclick="openAdminModal()" title="Admin Mode required for permanent delete &amp; database reset">
+          <span id="admin-mode-icon">🔒</span> <strong id="admin-mode-text">Admin: OFF</strong>
         </button>
 
         <button class="button-border toolbar-btn" onclick="exportCSV()" title="Export current view to CSV spreadsheet">
@@ -720,8 +724,60 @@ Loading activity log...
     </div>
   </div>
 
+  <!-- Modal 7: Admin Mode Unlock & Settings Dialog -->
+  <div class="modal-overlay" id="admin-modal">
+    <div class="modal-window outset-border" style="width: 410px;">
+      <div class="title-bar">
+        <div class="title-bar-text" id="admin-modal-title">🔐 Admin Mode Control</div>
+        <div class="title-bar-controls">
+          <button class="button-border title-btn" onclick="closeModal('admin-modal')">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="admin-unlock-panel">
+          <p style="margin-bottom: 10px; line-height: 1.4;">
+            Enter the <strong>Admin PIN</strong> to enable permanent deletion. Records deleted in Admin Mode are stored as permanent tombstones and will <strong>never reflect again</strong> across mobile, desktop, or server restarts.
+          </p>
+          <form onsubmit="submitAdminUnlock(event)">
+            <div class="form-group">
+              <label for="admin-pin-input">Admin PIN (Default: <code>1234</code>):</label>
+              <input type="password" id="admin-pin-input" class="inset-border" required placeholder="Enter Admin PIN" autocomplete="off" />
+            </div>
+            <div id="admin-unlock-error" style="color: #c00000; font-size: 11px; margin-bottom: 8px; display: none;"></div>
+            <div class="modal-footer">
+              <button type="submit" class="button-border" style="min-width: 90px;"><strong>🔓 Unlock</strong></button>
+              <button type="button" class="button-border" style="min-width: 80px;" onclick="closeModal('admin-modal')">Cancel</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="admin-active-panel" style="display: none;">
+          <div class="inset-border" style="padding: 8px; background: #ecfdf5; border-color: #059669; margin-bottom: 10px; font-size: 11px;">
+            <strong style="color: #065f46;">🔓 ADMIN MODE ACTIVE</strong><br>
+            Permanent deletions &amp; database reset are unlocked. Permanently deleted IDs tracked: <strong id="admin-deleted-count">0</strong>.
+          </div>
+
+          <form onsubmit="submitChangeAdminPin(event)" style="border-top: 1px solid #808080; padding-top: 8px; margin-bottom: 10px;">
+            <div style="font-weight: bold; margin-bottom: 6px;">Change Admin PIN</div>
+            <div class="form-group">
+              <label for="admin-new-pin">New PIN (min 4 chars):</label>
+              <input type="password" id="admin-new-pin" class="inset-border" minlength="4" required placeholder="Enter new Admin PIN" />
+            </div>
+            <div id="admin-pin-msg" style="font-size: 11px; margin-bottom: 6px; display: none;"></div>
+            <button type="submit" class="button-border">💾 Update PIN</button>
+          </form>
+
+          <div class="modal-footer">
+            <button type="button" class="button-border" onclick="lockAdminMode()" style="min-width: 110px;"><strong>🔒 Lock Admin</strong></button>
+            <button type="button" class="button-border" onclick="closeModal('admin-modal')" style="min-width: 80px;">Close</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Scripts -->
-  <script src="data.js?v=20261208"></script>
-  <script src="app.js?v=20261208"></script>
+  <script src="data.js?v=20261209"></script>
+  <script src="app.js?v=20261209"></script>
 </body>
 </html>
