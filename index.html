@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Railway Terminal Detention Management System — Windows 98 Edition</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=20261208">
 </head>
 <body>
 
@@ -266,7 +266,7 @@
 
       <!-- Window Status Bar -->
       <div class="status-bar">
-        <div class="status-cell inset-border" id="stat-total" style="width: 220px;">Loading: 33 Records</div>
+        <div class="status-cell inset-border" id="stat-total" style="width: 220px;">Loading records...</div>
         <div class="status-cell inset-border" id="stat-active" style="width: 200px;">Columns: 12 Standard</div>
         <div class="status-cell inset-border" id="stat-filter" style="width: 190px;">Filter: None</div>
         <div class="status-cell inset-border grow" id="stat-selection">Selected: None</div>
@@ -646,8 +646,8 @@
         <div style="display: flex; justify-content: center; align-items: center; padding: 10px; background: #f0f0f0; border: 1px solid #c0c0c0; border-radius: 4px;">
           <div style="text-align: center;">
             <div style="font-weight: bold; font-size: 11px; margin-bottom: 6px;">Scan with Phone Camera:</div>
-            <img src="https://api.qrserver.com/v1/create-qr-code/?size=140x140&amp;data=http://192.168.1.126:8080/mobile.html" 
-                 alt="Scan QR code for phone link" 
+            <img id="phone-qr-img" src="https://api.qrserver.com/v1/create-qr-code/?size=140x140&amp;data=http://192.168.1.126:8080/mobile.html" 
+                 alt="Scan QR code for phone link"  
                  style="width: 140px; height: 140px; border: 2px solid #808080; background: #fff; padding: 4px;" />
           </div>
         </div>
@@ -721,7 +721,7 @@ Loading activity log...
   </div>
 
   <!-- Scripts -->
-  <script src="data.js"></script>
-  <script src="app.js"></script>
+  <script src="data.js?v=20261208"></script>
+  <script src="app.js?v=20261208"></script>
 </body>
 </html>

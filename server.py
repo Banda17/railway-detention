@@ -11,6 +11,12 @@ import sys
 import json
 import sqlite3
 import urllib.parse
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+import signal
 from datetime import datetime
 
 # Configure standard streams for UTF-8 compatibility on Windows
@@ -34,32 +40,46 @@ default_data_dir = "/mnt/data" if os.path.exists("/mnt/data") and os.path.isdir(
 DATA_DIR = os.environ.get("PERSISTENT_DIR", default_data_dir)
 os.makedirs(DATA_DIR, exist_ok=True)
 
-DB_PATH = os.environ.get("DB_PATH", os.path.join(DATA_DIR, "detention.db"))
+PERSISTENT_DB_PATH = os.environ.get("DB_PATH", os.path.join(DATA_DIR, "detention.db"))
 LOG_DIR = os.environ.get("LOG_DIR", os.path.join(DATA_DIR, "logs"))
 BACKUP_DIR = os.environ.get("BACKUP_DIR", os.path.join(DATA_DIR, "backups"))
 
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
-# If persistent directory is mounted and DB doesn't exist yet, seed it from BASE_DIR baseline
-import shutil
-if os.path.abspath(DATA_DIR) != os.path.abspath(BASE_DIR):
-    base_db = os.path.join(BASE_DIR, "detention.db")
-    if not os.path.exists(DB_PATH) and os.path.exists(base_db):
-        try:
-            shutil.copy2(base_db, DB_PATH)
-            print(f"[STORAGE] Copied baseline database from {base_db} to persistent storage {DB_PATH}")
-        except Exception as e:
-            print(f"[STORAGE WARNING] Failed copying baseline db: {e}")
+IS_CLOUD_RUN = bool(os.environ.get("K_SERVICE"))
+IS_EXTERNAL_STORAGE = os.path.abspath(DATA_DIR) != os.path.abspath(BASE_DIR)
 
-    for bk_name in ("loading_backup.json", "unloading_backup.json", "terminals_backup.json"):
-        src = os.path.join(BASE_DIR, "backups", bk_name)
-        dst = os.path.join(BACKUP_DIR, bk_name)
-        if os.path.exists(src) and not os.path.exists(dst):
-            try:
-                shutil.copy2(src, dst)
-            except Exception:
-                pass
+def check_persistent_storage():
+    """Return True when database resides on local disk or a mounted external volume."""
+    if not IS_CLOUD_RUN:
+        return True
+    if IS_EXTERNAL_STORAGE:
+        try:
+            if os.path.ismount(DATA_DIR):
+                return True
+            if os.path.exists("/proc/mounts"):
+                with open("/proc/mounts", "r", encoding="utf-8") as mf:
+                    mounts = mf.read()
+                if DATA_DIR in mounts:
+                    return True
+        except Exception:
+            pass
+    return False
+
+HAS_PERSISTENT_STORAGE = check_persistent_storage()
+
+# On Cloud Run with a GCS FUSE mount (/mnt/data), running SQLite WAL directly over FUSE causes
+# locking/mmap stalls and dropped WAL commits. Keep the live SQLite file on fast local temp disk
+# and flush atomic snapshots to PERSISTENT_DB_PATH + JSON backups on every mutation.
+if IS_EXTERNAL_STORAGE:
+    DB_PATH = os.path.join(tempfile.gettempdir(), "railway_detention_live.db")
+else:
+    DB_PATH = PERSISTENT_DB_PATH
+
+DB_LOCK = threading.RLock()
+LOG_LOCK = threading.Lock()
+INSTANCE_ID = uuid.uuid4().hex[:10]
 
 import logging
 from logging.handlers import RotatingFileHandler
@@ -82,11 +102,21 @@ logger.setLevel(logging.INFO)
 logger.addHandler(file_handler)
 logger.addHandler(console_handler)
 
-DATA_VERSION = int(datetime.now().timestamp() * 1000)
+DATA_VERSION = int(time.time() * 1000)
+_ID_SEQ = 0
 
 def bump_data_version():
     global DATA_VERSION
-    DATA_VERSION = int(datetime.now().timestamp() * 1000)
+    with DB_LOCK:
+        now_ms = int(time.time() * 1000)
+        DATA_VERSION = max(DATA_VERSION + 1, now_ms)
+        return DATA_VERSION
+
+def next_record_id(prefix):
+    global _ID_SEQ
+    with DB_LOCK:
+        _ID_SEQ = (_ID_SEQ + 1) % 1000
+        return f"{prefix}-{int(time.time() * 1000)}-{_ID_SEQ:03d}"
 
 ACTIVITY_LOG_FILE = os.path.join(LOG_DIR, "activity_log.txt")
 
@@ -104,8 +134,9 @@ def log_activity(action, table_name, record_id, details="", payload=None):
     
     line = f"[{ts}] [{action.upper():<6}] [{table_name}] ID={record_id}: {details}{payload_str}\n"
     try:
-        with open(ACTIVITY_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(line)
+        with LOG_LOCK:
+            with open(ACTIVITY_LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line)
     except Exception as e:
         print(f"Failed to write to activity log: {e}")
     
@@ -153,38 +184,82 @@ def get_db():
     conn.row_factory = sqlite3.Row
     return conn
 
-def sync_backup(conn):
-    try:
-        os.makedirs(BACKUP_DIR, exist_ok=True)
-        cursor = conn.cursor()
-        
-        cursor.execute("SELECT * FROM loading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
-        loading_rows = [dict(r) for r in cursor.fetchall()]
-        # NEVER wipe existing backup if current database table is empty!
-        if len(loading_rows) > 0:
-            with open(os.path.join(BACKUP_DIR, "loading_backup.json"), "w", encoding="utf-8") as f:
-                json.dump(loading_rows, f, indent=2, ensure_ascii=False)
-            
-        cursor.execute("SELECT * FROM unloading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
-        unloading_rows = [dict(r) for r in cursor.fetchall()]
-        if len(unloading_rows) > 0:
-            with open(os.path.join(BACKUP_DIR, "unloading_backup.json"), "w", encoding="utf-8") as f:
-                json.dump(unloading_rows, f, indent=2, ensure_ascii=False)
+def atomic_write_json(target_path, data):
+    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+    tmp_path = f"{target_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, target_path)
 
-        cursor.execute("SELECT * FROM terminals ORDER BY s_no ASC;")
-        terminals_rows = [dict(r) for r in cursor.fetchall()]
-        if len(terminals_rows) > 0:
-            with open(os.path.join(BACKUP_DIR, "terminals_backup.json"), "w", encoding="utf-8") as f:
-                json.dump(terminals_rows, f, indent=2, ensure_ascii=False)
-        
-        # Increment sync version so mobile and desktop clients detect changes immediately
-        bump_data_version()
+def persist_db_snapshot(conn):
+    """Flush a consistent single-file SQLite snapshot to PERSISTENT_DB_PATH when using fast local live DB."""
+    if os.path.abspath(DB_PATH) == os.path.abspath(PERSISTENT_DB_PATH):
+        return
+    try:
+        os.makedirs(os.path.dirname(PERSISTENT_DB_PATH), exist_ok=True)
+        local_snap = os.path.join(tempfile.gettempdir(), f"detention_snap_{os.getpid()}.db")
+        if os.path.exists(local_snap):
+            os.remove(local_snap)
+        snap_conn = sqlite3.connect(local_snap, timeout=30.0)
+        try:
+            conn.backup(snap_conn)
+        finally:
+            snap_conn.close()
+        remote_tmp = f"{PERSISTENT_DB_PATH}.tmp.{os.getpid()}"
+        shutil.copyfile(local_snap, remote_tmp)
+        os.replace(remote_tmp, PERSISTENT_DB_PATH)
+        if os.path.exists(local_snap):
+            os.remove(local_snap)
     except Exception as e:
-        print(f"Warning: backup sync failed: {e}")
+        print(f"Warning: persistent DB snapshot failed: {e}")
+
+def _table_has_user_delete(cursor, table_name):
+    try:
+        cursor.execute(
+            "SELECT 1 FROM audit_log WHERE action IN ('DELETE', 'RESET_WIPE') AND table_name IN (?, 'ALL_TABLES') LIMIT 1;",
+            (table_name,)
+        )
+        return cursor.fetchone() is not None
+    except Exception:
+        return False
+
+def sync_backup(conn):
+    with DB_LOCK:
+        bump_data_version()
+        try:
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            cursor = conn.cursor()
+
+            cursor.execute("SELECT * FROM loading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
+            loading_rows = [dict(r) for r in cursor.fetchall()]
+            if len(loading_rows) > 0 or _table_has_user_delete(cursor, "loading_detention"):
+                atomic_write_json(os.path.join(BACKUP_DIR, "loading_backup.json"), loading_rows)
+
+            cursor.execute("SELECT * FROM unloading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
+            unloading_rows = [dict(r) for r in cursor.fetchall()]
+            if len(unloading_rows) > 0 or _table_has_user_delete(cursor, "unloading_detention"):
+                atomic_write_json(os.path.join(BACKUP_DIR, "unloading_backup.json"), unloading_rows)
+
+            cursor.execute("SELECT * FROM terminals ORDER BY s_no ASC;")
+            terminals_rows = [dict(r) for r in cursor.fetchall()]
+            if len(terminals_rows) > 0 or _table_has_user_delete(cursor, "terminals"):
+                atomic_write_json(os.path.join(BACKUP_DIR, "terminals_backup.json"), terminals_rows)
+
+            persist_db_snapshot(conn)
+        except Exception as e:
+            print(f"Warning: backup sync failed: {e}")
 
 class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=BASE_DIR, **kwargs)
+
+    def end_headers(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/" or path.endswith((".html", ".js", ".css")):
+            self.send_header("Cache-Control", "no-cache, must-revalidate")
+        super().end_headers()
 
     def log_message(self, format, *args):
         # Clean logging
@@ -195,6 +270,8 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -282,6 +359,8 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
             elif path == "/api/sync-status":
                 self.send_json({
                     "version": DATA_VERSION,
+                    "instanceId": INSTANCE_ID,
+                    "persistentStorage": HAS_PERSISTENT_STORAGE,
                     "serverTime": datetime.now().isoformat()
                 })
 
@@ -302,6 +381,11 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                     "status": "online",
                     "database": "SQLite 3",
                     "walMode": True,
+                    "version": DATA_VERSION,
+                    "instanceId": INSTANCE_ID,
+                    "persistentStorage": HAS_PERSISTENT_STORAGE,
+                    "isCloudRun": IS_CLOUD_RUN,
+                    "dataDir": DATA_DIR,
                     "dbSizeKb": round(db_size / 1024, 2),
                     "terminalsTotal": tot_terms,
                     "terminalsActive": act_terms,
@@ -368,26 +452,28 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                 lines = []
                 if os.path.exists(ACTIVITY_LOG_FILE):
                     try:
-                        with open(ACTIVITY_LOG_FILE, "r", encoding="utf-8") as f:
-                            all_lines = f.readlines()
-                            lines = [l for l in all_lines if l.strip()][-200:] # Last 200 activity entries
+                        with LOG_LOCK:
+                            with open(ACTIVITY_LOG_FILE, "r", encoding="utf-8") as f:
+                                all_lines = f.readlines()
+                                lines = [l for l in all_lines if l.strip()][-200:]
                     except Exception as e:
-                        lines = [f"Error reading activity log: {e}"]
-                
-                # If file log has fewer than 5 entries, enrich with SQLite audit_log table
-                if len(lines) < 5:
-                    try:
-                        cursor.execute("SELECT id, action, table_name, record_id, details, created_at FROM audit_log ORDER BY id ASC LIMIT 200;")
-                        rows = [dict(r) for r in cursor.fetchall()]
-                        if rows:
-                            db_lines = [f"[{r['created_at']}] [{r['action']:<6}] [{r['table_name']}] ID={r['record_id']}: {r.get('details','')}\n" for r in rows]
-                            existing_set = set(lines)
-                            for dbl in db_lines:
-                                if dbl not in existing_set:
-                                    lines.append(dbl)
-                    except Exception:
-                        pass
+                        lines = [f"Error reading activity log: {e}\n"]
 
+                # Always enrich with SQLite audit_log entries so DB-persisted history is never lost
+                try:
+                    cursor.execute("SELECT id, action, table_name, record_id, details, created_at FROM audit_log ORDER BY id DESC LIMIT 200;")
+                    rows = list(reversed([dict(r) for r in cursor.fetchall()]))
+                    if rows:
+                        db_lines = [f"[{r['created_at']}] [{r['action']:<6}] [{r['table_name']}] ID={r['record_id']}: {r.get('details','')}\n" for r in rows]
+                        existing_set = set(l.strip() for l in lines)
+                        for dbl in db_lines:
+                            if dbl.strip() not in existing_set:
+                                lines.append(dbl)
+                                existing_set.add(dbl.strip())
+                except Exception:
+                    pass
+
+                lines = lines[-200:]
                 self.send_json({
                     "status": "ok",
                     "logFile": ACTIVITY_LOG_FILE,
@@ -402,241 +488,53 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
             conn.close()
 
     def handle_api_post(self, path, body):
-        conn = get_db()
-        cursor = conn.cursor()
+        with DB_LOCK:
+            conn = get_db()
+            cursor = conn.cursor()
 
-        try:
-            if path == "/api/terminals":
-                new_id = body.get("id") or f"TERM-{int(datetime.now().timestamp()*1000)}"
-                cursor.execute("SELECT COALESCE(MAX(s_no), 0) + 1 FROM terminals;")
-                s_no = body.get("sNo") or cursor.fetchone()[0]
+            try:
+                if path == "/api/terminals":
+                    new_id = body.get("id") or next_record_id("TERM")
+                    cursor.execute("SELECT COALESCE(MAX(s_no), 0) + 1 FROM terminals;")
+                    s_no = body.get("sNo") or cursor.fetchone()[0]
 
-                cursor.execute("""
-                INSERT INTO terminals (id, s_no, code, name, category, subcategory, serving_station, is_active)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-                """, (
-                    new_id,
-                    s_no,
-                    body.get("code", "").upper().strip(),
-                    body.get("name", "").upper().strip(),
-                    body.get("category", "Goods Shed"),
-                    body.get("subcategory", "GROUP I"),
-                    body.get("servingStation", "").upper().strip(),
-                    1 if body.get("active", True) else 0
-                ))
-                details = f"Added terminal {body.get('code')} ({body.get('name')})"
-                cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('INSERT', 'terminals', ?, ?);",
-                               (new_id, details))
-                conn.commit()
-                sync_backup(conn)
-                log_activity("INSERT", "terminals", new_id, details, body)
-                self.send_json({"success": True, "id": new_id})
-
-            elif path == "/api/loading":
-                new_id = body.get("id") or f"LD-{int(datetime.now().timestamp()*1000)}"
-                cursor.execute("""
-                INSERT INTO loading_detention (
-                    id, s_no, station, arrl_time, placement_time, release_time,
-                    out_loco_no, loco_arrl_time, crew_arrl_time, tmr_arrl_time,
-                    ready_time, dept_time, remarks
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """, (
-                    new_id,
-                    str(body.get("sNo", "")),
-                    body.get("station", "").upper().strip(),
-                    body.get("arrlTime", ""),
-                    body.get("placementTime", ""),
-                    body.get("releaseTime", ""),
-                    body.get("outLocoNo", ""),
-                    body.get("locoArrlTime", ""),
-                    body.get("crewArrlTime", ""),
-                    body.get("tmrArrlTime", ""),
-                    body.get("readyTime", ""),
-                    body.get("deptTime", ""),
-                    body.get("remarks", "")
-                ))
-                details = f"Station={body.get('station')} SNo={body.get('sNo')} Loco={body.get('outLocoNo')}"
-                cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('INSERT', 'loading_detention', ?, ?);",
-                               (new_id, details))
-                conn.commit()
-                sync_backup(conn)
-                log_activity("INSERT", "loading_detention", new_id, details, body)
-                self.send_json({"success": True, "id": new_id})
-
-            elif path == "/api/unloading":
-                new_id = body.get("id") or f"UD-{int(datetime.now().timestamp()*1000)}"
-                cursor.execute("""
-                INSERT INTO unloading_detention (
-                    id, s_no, station, arrl_time, placement_time, release_time,
-                    out_loco_no, loco_arrl_time, crew_arrl_time, tmr_arrl_time,
-                    ready_time, dept_time, remarks
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """, (
-                    new_id,
-                    str(body.get("sNo", "")),
-                    body.get("station", "").upper().strip(),
-                    body.get("arrlTime", ""),
-                    body.get("placementTime", ""),
-                    body.get("releaseTime", ""),
-                    body.get("outLocoNo", ""),
-                    body.get("locoArrlTime", ""),
-                    body.get("crewArrlTime", ""),
-                    body.get("tmrArrlTime", ""),
-                    body.get("readyTime", ""),
-                    body.get("deptTime", ""),
-                    body.get("remarks", "")
-                ))
-                details = f"Station={body.get('station')} SNo={body.get('sNo')} Loco={body.get('outLocoNo')}"
-                cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('INSERT', 'unloading_detention', ?, ?);",
-                               (new_id, details))
-                conn.commit()
-                sync_backup(conn)
-                log_activity("INSERT", "unloading_detention", new_id, details, body)
-                self.send_json({"success": True, "id": new_id})
-
-            elif path == "/api/settings":
-                for k, v in body.items():
-                    cursor.execute("INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP);", (k, str(v)))
-                conn.commit()
-                log_activity("UPDATE", "app_settings", "SETTINGS", f"Updated settings: {list(body.keys())}", body)
-                self.send_json({"success": True})
-
-            elif path == "/api/reset":
-                # STRICT SAFETY GUARD: Must send {"confirm": "CONFIRM RESET"}
-                if body.get("confirm") != "CONFIRM RESET":
-                    logger.warning("RESET API rejected: missing {'confirm': 'CONFIRM RESET'}")
-                    self.send_json({"error": "Reset blocked for safety. You must send {'confirm': 'CONFIRM RESET'}"}, 403)
-                    return
-
-                logger.warning("RESET API called with confirmation! Creating safety backup first...")
-                sync_backup(conn)
-                
-                # Count records before reset
-                cursor.execute("SELECT COUNT(*) FROM loading_detention;")
-                load_count = cursor.fetchone()[0]
-                cursor.execute("SELECT COUNT(*) FROM unloading_detention;")
-                unload_count = cursor.fetchone()[0]
-                
-                if load_count > 0 or unload_count > 0:
-                    backup_dir = os.path.join(BASE_DIR, "backups")
-                    os.makedirs(backup_dir, exist_ok=True)
-                    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    
-                    cursor.execute("SELECT * FROM loading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
-                    load_rows = [dict(r) for r in cursor.fetchall()]
-                    with open(os.path.join(backup_dir, f"loading_BEFORE_RESET_{ts}.json"), "w", encoding="utf-8") as f:
-                        json.dump(load_rows, f, indent=2, ensure_ascii=False)
-                    
-                    cursor.execute("SELECT * FROM unloading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
-                    unload_rows = [dict(r) for r in cursor.fetchall()]
-                    with open(os.path.join(backup_dir, f"unloading_BEFORE_RESET_{ts}.json"), "w", encoding="utf-8") as f:
-                        json.dump(unload_rows, f, indent=2, ensure_ascii=False)
-                    
-                    logger.warning(f"RESET: Backed up {load_count} loading + {unload_count} unloading records to backups/*_BEFORE_RESET_{ts}.json")
-                
-                import init_db
-                init_db.initialize(force=True)
-                log_activity("RESET_WIPE", "ALL_TABLES", "SYSTEM", f"Reset executed. Wiped {load_count} loading + {unload_count} unloading records.")
-                self.send_json({"success": True, "message": f"Database reset. {load_count + unload_count} records backed up to backups/ folder."})
-
-            elif path == "/api/sync-cache":
-                # Resilient Cache Sync: Allows browser or mobile client to restore records if server container restarted
-                cached_loading = body.get("loading", [])
-                cached_unloading = body.get("unloading", [])
-                restored_loading = 0
-                restored_unloading = 0
-
-                if cached_loading and isinstance(cached_loading, list):
-                    for item in cached_loading:
-                        rid = item.get("id") or f"LD-{int(datetime.now().timestamp()*1000)}"
-                        cursor.execute("""
-                        INSERT OR IGNORE INTO loading_detention (
-                            id, s_no, station, arrl_time, placement_time, release_time,
-                            out_loco_no, loco_arrl_time, crew_arrl_time, tmr_arrl_time,
-                            ready_time, dept_time, remarks
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                        """, (
-                            rid, str(item.get("sNo", "")), str(item.get("station", "")).upper().strip(),
-                            item.get("arrlTime", ""), item.get("placementTime", ""), item.get("releaseTime", ""),
-                            item.get("outLocoNo", ""), item.get("locoArrlTime", ""), item.get("crewArrlTime", ""),
-                            item.get("tmrArrlTime", ""), item.get("readyTime", ""), item.get("deptTime", ""),
-                            item.get("remarks", "")
-                        ))
-                        if cursor.rowcount > 0:
-                            restored_loading += 1
-
-                if cached_unloading and isinstance(cached_unloading, list):
-                    for item in cached_unloading:
-                        rid = item.get("id") or f"UD-{int(datetime.now().timestamp()*1000)}"
-                        cursor.execute("""
-                        INSERT OR IGNORE INTO unloading_detention (
-                            id, s_no, station, arrl_time, placement_time, release_time,
-                            out_loco_no, loco_arrl_time, crew_arrl_time, tmr_arrl_time,
-                            ready_time, dept_time, remarks
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                        """, (
-                            rid, str(item.get("sNo", "")), str(item.get("station", "")).upper().strip(),
-                            item.get("arrlTime", ""), item.get("placementTime", ""), item.get("releaseTime", ""),
-                            item.get("outLocoNo", ""), item.get("locoArrlTime", ""), item.get("crewArrlTime", ""),
-                            item.get("tmrArrlTime", ""), item.get("readyTime", ""), item.get("deptTime", ""),
-                            item.get("remarks", "")
-                        ))
-                        if cursor.rowcount > 0:
-                            restored_unloading += 1
-
-                if restored_loading > 0 or restored_unloading > 0:
-                    conn.commit()
-                    sync_backup(conn)
-                    log_activity("SYNC", "CACHE_RESTORE", "CLIENT", f"Restored {restored_loading} loading and {restored_unloading} unloading records from client cache.")
-
-                self.send_json({"success": True, "restoredLoading": restored_loading, "restoredUnloading": restored_unloading})
-
-            else:
-                self.send_json({"error": "Unknown POST endpoint"}, 404)
-
-        finally:
-            conn.close()
-
-    def handle_api_put(self, path, body):
-        conn = get_db()
-        cursor = conn.cursor()
-
-        try:
-            parts = path.strip("/").split("/")
-            if len(parts) >= 3:
-                resource = parts[1]
-                rec_id = parts[2]
-
-                if resource == "terminals":
                     cursor.execute("""
-                    UPDATE terminals
-                    SET code = ?, name = ?, category = ?, subcategory = ?, serving_station = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ?;
+                    INSERT INTO terminals (id, s_no, code, name, category, subcategory, serving_station, is_active)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?);
                     """, (
-                        body.get("code", "").upper().strip(),
-                        body.get("name", "").upper().strip(),
+                        new_id,
+                        s_no,
+                        str(body.get("code", "")).upper().strip(),
+                        str(body.get("name", "")).upper().strip(),
                         body.get("category", "Goods Shed"),
                         body.get("subcategory", "GROUP I"),
-                        body.get("servingStation", "").upper().strip(),
-                        1 if body.get("active", True) else 0,
-                        rec_id
+                        str(body.get("servingStation", "")).upper().strip(),
+                        1 if body.get("active", True) else 0
                     ))
+                    details = f"Added terminal {body.get('code')} ({body.get('name')})"
+                    cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('INSERT', 'terminals', ?, ?);",
+                                   (new_id, details))
                     conn.commit()
                     sync_backup(conn)
-                    log_activity("UPDATE", "terminals", rec_id, f"Updated terminal {body.get('code')}", body)
-                    self.send_json({"success": True, "id": rec_id})
+                    log_activity("INSERT", "terminals", new_id, details, body)
+                    self.send_json({"success": True, "id": new_id, "version": DATA_VERSION})
 
-                elif resource in ("loading", "unloading"):
-                    tbl = "loading_detention" if resource == "loading" else "unloading_detention"
-                    cursor.execute(f"""
-                    UPDATE {tbl}
-                    SET s_no = ?, station = ?, arrl_time = ?, placement_time = ?, release_time = ?,
-                        out_loco_no = ?, loco_arrl_time = ?, crew_arrl_time = ?, tmr_arrl_time = ?,
-                        ready_time = ?, dept_time = ?, remarks = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ?;
+                elif path == "/api/loading":
+                    station = str(body.get("station", "")).upper().strip()
+                    if not station:
+                        self.send_json({"error": "Station is required"}, 400)
+                        return
+                    new_id = body.get("id") or next_record_id("LD")
+                    cursor.execute("""
+                    INSERT INTO loading_detention (
+                        id, s_no, station, arrl_time, placement_time, release_time,
+                        out_loco_no, loco_arrl_time, crew_arrl_time, tmr_arrl_time,
+                        ready_time, dept_time, remarks
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """, (
+                        new_id,
                         str(body.get("sNo", "")),
-                        body.get("station", "").upper().strip(),
+                        station,
                         body.get("arrlTime", ""),
                         body.get("placementTime", ""),
                         body.get("releaseTime", ""),
@@ -646,61 +544,289 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                         body.get("tmrArrlTime", ""),
                         body.get("readyTime", ""),
                         body.get("deptTime", ""),
-                        body.get("remarks", ""),
-                        rec_id
+                        body.get("remarks", "")
                     ))
+                    details = f"Station={station} SNo={body.get('sNo')} Loco={body.get('outLocoNo')}"
+                    cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('INSERT', 'loading_detention', ?, ?);",
+                                   (new_id, details))
                     conn.commit()
                     sync_backup(conn)
-                    log_activity("UPDATE", tbl, rec_id, f"Updated record Station={body.get('station')} SNo={body.get('sNo')}", body)
-                    self.send_json({"success": True, "id": rec_id})
+                    log_activity("INSERT", "loading_detention", new_id, details, body)
+                    self.send_json({"success": True, "id": new_id, "version": DATA_VERSION})
+
+                elif path == "/api/unloading":
+                    station = str(body.get("station", "")).upper().strip()
+                    if not station:
+                        self.send_json({"error": "Station is required"}, 400)
+                        return
+                    new_id = body.get("id") or next_record_id("UD")
+                    cursor.execute("""
+                    INSERT INTO unloading_detention (
+                        id, s_no, station, arrl_time, placement_time, release_time,
+                        out_loco_no, loco_arrl_time, crew_arrl_time, tmr_arrl_time,
+                        ready_time, dept_time, remarks
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """, (
+                        new_id,
+                        str(body.get("sNo", "")),
+                        station,
+                        body.get("arrlTime", ""),
+                        body.get("placementTime", ""),
+                        body.get("releaseTime", ""),
+                        body.get("outLocoNo", ""),
+                        body.get("locoArrlTime", ""),
+                        body.get("crewArrlTime", ""),
+                        body.get("tmrArrlTime", ""),
+                        body.get("readyTime", ""),
+                        body.get("deptTime", ""),
+                        body.get("remarks", "")
+                    ))
+                    details = f"Station={station} SNo={body.get('sNo')} Loco={body.get('outLocoNo')}"
+                    cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('INSERT', 'unloading_detention', ?, ?);",
+                                   (new_id, details))
+                    conn.commit()
+                    sync_backup(conn)
+                    log_activity("INSERT", "unloading_detention", new_id, details, body)
+                    self.send_json({"success": True, "id": new_id, "version": DATA_VERSION})
+
+                elif path == "/api/settings":
+                    for k, v in body.items():
+                        cursor.execute("INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP);", (k, str(v)))
+                    conn.commit()
+                    bump_data_version()
+                    persist_db_snapshot(conn)
+                    log_activity("UPDATE", "app_settings", "SETTINGS", f"Updated settings: {list(body.keys())}", body)
+                    self.send_json({"success": True, "version": DATA_VERSION})
+
+                elif path == "/api/reset":
+                    # STRICT SAFETY GUARD: Must send {"confirm": "CONFIRM RESET"}
+                    if body.get("confirm") != "CONFIRM RESET":
+                        logger.warning("RESET API rejected: missing {'confirm': 'CONFIRM RESET'}")
+                        self.send_json({"error": "Reset blocked for safety. You must send {'confirm': 'CONFIRM RESET'}"}, 403)
+                        return
+
+                    logger.warning("RESET API called with confirmation! Creating safety backup first...")
+                    sync_backup(conn)
+
+                    cursor.execute("SELECT COUNT(*) FROM loading_detention;")
+                    load_count = cursor.fetchone()[0]
+                    cursor.execute("SELECT COUNT(*) FROM unloading_detention;")
+                    unload_count = cursor.fetchone()[0]
+
+                    if load_count > 0 or unload_count > 0:
+                        os.makedirs(BACKUP_DIR, exist_ok=True)
+                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+                        cursor.execute("SELECT * FROM loading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
+                        load_rows = [dict(r) for r in cursor.fetchall()]
+                        atomic_write_json(os.path.join(BACKUP_DIR, f"loading_BEFORE_RESET_{ts}.json"), load_rows)
+
+                        cursor.execute("SELECT * FROM unloading_detention ORDER BY CAST(s_no AS INTEGER) ASC;")
+                        unload_rows = [dict(r) for r in cursor.fetchall()]
+                        atomic_write_json(os.path.join(BACKUP_DIR, f"unloading_BEFORE_RESET_{ts}.json"), unload_rows)
+
+                        logger.warning(f"RESET: Backed up {load_count} loading + {unload_count} unloading records to backups/*_BEFORE_RESET_{ts}.json")
+
+                    conn.close()
+                    import init_db
+                    init_db.DB_PATH = DB_PATH
+                    init_db.initialize(force=True)
+                    conn = get_db()
+                    cursor = conn.cursor()
+                    wipe_msg = f"Reset executed. Wiped {load_count} loading + {unload_count} unloading records."
+                    cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('RESET_WIPE', 'ALL_TABLES', 'SYSTEM', ?);", (wipe_msg,))
+                    conn.commit()
+                    sync_backup(conn)
+                    log_activity("RESET_WIPE", "ALL_TABLES", "SYSTEM", wipe_msg)
+                    self.send_json({"success": True, "version": DATA_VERSION, "message": f"Database reset. {load_count + unload_count} records backed up to backups/ folder."})
+
+                elif path == "/api/sync-cache":
+                    # Resilient Cache Sync: Allows browser or mobile client to restore missing records
+                    cached_loading = body.get("loading", [])
+                    cached_unloading = body.get("unloading", [])
+                    restored_loading = 0
+                    restored_unloading = 0
+
+                    if cached_loading and isinstance(cached_loading, list):
+                        for item in cached_loading:
+                            station = str(item.get("station", "")).upper().strip()
+                            if not station:
+                                continue
+                            rid = item.get("id") or next_record_id("LD")
+                            cursor.execute("""
+                            INSERT OR IGNORE INTO loading_detention (
+                                id, s_no, station, arrl_time, placement_time, release_time,
+                                out_loco_no, loco_arrl_time, crew_arrl_time, tmr_arrl_time,
+                                ready_time, dept_time, remarks
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """, (
+                                rid, str(item.get("sNo", "")), station,
+                                item.get("arrlTime", ""), item.get("placementTime", ""), item.get("releaseTime", ""),
+                                item.get("outLocoNo", ""), item.get("locoArrlTime", ""), item.get("crewArrlTime", ""),
+                                item.get("tmrArrlTime", ""), item.get("readyTime", ""), item.get("deptTime", ""),
+                                item.get("remarks", "")
+                            ))
+                            if cursor.rowcount > 0:
+                                restored_loading += 1
+
+                    if cached_unloading and isinstance(cached_unloading, list):
+                        for item in cached_unloading:
+                            station = str(item.get("station", "")).upper().strip()
+                            if not station:
+                                continue
+                            rid = item.get("id") or next_record_id("UD")
+                            cursor.execute("""
+                            INSERT OR IGNORE INTO unloading_detention (
+                                id, s_no, station, arrl_time, placement_time, release_time,
+                                out_loco_no, loco_arrl_time, crew_arrl_time, tmr_arrl_time,
+                                ready_time, dept_time, remarks
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """, (
+                                rid, str(item.get("sNo", "")), station,
+                                item.get("arrlTime", ""), item.get("placementTime", ""), item.get("releaseTime", ""),
+                                item.get("outLocoNo", ""), item.get("locoArrlTime", ""), item.get("crewArrlTime", ""),
+                                item.get("tmrArrlTime", ""), item.get("readyTime", ""), item.get("deptTime", ""),
+                                item.get("remarks", "")
+                            ))
+                            if cursor.rowcount > 0:
+                                restored_unloading += 1
+
+                    if restored_loading > 0 or restored_unloading > 0:
+                        msg = f"Restored {restored_loading} loading and {restored_unloading} unloading records from client cache."
+                        cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('SYNC', 'CACHE_RESTORE', 'CLIENT', ?);", (msg,))
+                        conn.commit()
+                        sync_backup(conn)
+                        log_activity("SYNC", "CACHE_RESTORE", "CLIENT", msg)
+
+                    self.send_json({"success": True, "version": DATA_VERSION, "restoredLoading": restored_loading, "restoredUnloading": restored_unloading})
 
                 else:
-                    self.send_json({"error": "Unknown resource"}, 404)
-            else:
-                self.send_json({"error": "Invalid PUT path"}, 400)
+                    self.send_json({"error": "Unknown POST endpoint"}, 404)
 
-        finally:
-            conn.close()
+            finally:
+                conn.close()
+
+    def handle_api_put(self, path, body):
+        with DB_LOCK:
+            conn = get_db()
+            cursor = conn.cursor()
+
+            try:
+                parts = path.strip("/").split("/")
+                if len(parts) >= 3:
+                    resource = parts[1]
+                    rec_id = parts[2]
+
+                    if resource == "terminals":
+                        cursor.execute("""
+                        UPDATE terminals
+                        SET code = ?, name = ?, category = ?, subcategory = ?, serving_station = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?;
+                        """, (
+                            str(body.get("code", "")).upper().strip(),
+                            str(body.get("name", "")).upper().strip(),
+                            body.get("category", "Goods Shed"),
+                            body.get("subcategory", "GROUP I"),
+                            str(body.get("servingStation", "")).upper().strip(),
+                            1 if body.get("active", True) else 0,
+                            rec_id
+                        ))
+                        if cursor.rowcount == 0:
+                            self.send_json({"error": "Terminal not found"}, 404)
+                            return
+                        details = f"Updated terminal {body.get('code')}"
+                        cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('UPDATE', 'terminals', ?, ?);",
+                                       (rec_id, details))
+                        conn.commit()
+                        sync_backup(conn)
+                        log_activity("UPDATE", "terminals", rec_id, details, body)
+                        self.send_json({"success": True, "id": rec_id, "version": DATA_VERSION})
+
+                    elif resource in ("loading", "unloading"):
+                        tbl = "loading_detention" if resource == "loading" else "unloading_detention"
+                        station = str(body.get("station", "")).upper().strip()
+                        cursor.execute(f"""
+                        UPDATE {tbl}
+                        SET s_no = ?, station = ?, arrl_time = ?, placement_time = ?, release_time = ?,
+                            out_loco_no = ?, loco_arrl_time = ?, crew_arrl_time = ?, tmr_arrl_time = ?,
+                            ready_time = ?, dept_time = ?, remarks = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?;
+                        """, (
+                            str(body.get("sNo", "")),
+                            station,
+                            body.get("arrlTime", ""),
+                            body.get("placementTime", ""),
+                            body.get("releaseTime", ""),
+                            body.get("outLocoNo", ""),
+                            body.get("locoArrlTime", ""),
+                            body.get("crewArrlTime", ""),
+                            body.get("tmrArrlTime", ""),
+                            body.get("readyTime", ""),
+                            body.get("deptTime", ""),
+                            body.get("remarks", ""),
+                            rec_id
+                        ))
+                        if cursor.rowcount == 0:
+                            self.send_json({"error": "Record not found"}, 404)
+                            return
+                        details = f"Updated record Station={station} SNo={body.get('sNo')}"
+                        cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('UPDATE', ?, ?, ?);",
+                                       (tbl, rec_id, details))
+                        conn.commit()
+                        sync_backup(conn)
+                        log_activity("UPDATE", tbl, rec_id, details, body)
+                        self.send_json({"success": True, "id": rec_id, "version": DATA_VERSION})
+
+                    else:
+                        self.send_json({"error": "Unknown resource"}, 404)
+                else:
+                    self.send_json({"error": "Invalid PUT path"}, 400)
+
+            finally:
+                conn.close()
 
     def handle_api_delete(self, path):
-        conn = get_db()
-        cursor = conn.cursor()
+        with DB_LOCK:
+            conn = get_db()
+            cursor = conn.cursor()
 
-        try:
-            parts = path.strip("/").split("/")
-            if len(parts) >= 3:
-                resource = parts[1]
-                rec_id = parts[2]
+            try:
+                parts = path.strip("/").split("/")
+                if len(parts) >= 3:
+                    resource = parts[1]
+                    rec_id = parts[2]
 
-                tbl_map = {
-                    "terminals": "terminals",
-                    "loading": "loading_detention",
-                    "unloading": "unloading_detention"
-                }
+                    tbl_map = {
+                        "terminals": "terminals",
+                        "loading": "loading_detention",
+                        "unloading": "unloading_detention"
+                    }
 
-                if resource in tbl_map:
-                    tbl = tbl_map[resource]
-                    
-                    # Fetch snapshot before deleting
-                    cursor.execute(f"SELECT * FROM {tbl} WHERE id = ?;", (rec_id,))
-                    row = cursor.fetchone()
-                    snapshot = dict(row) if row else {}
+                    if resource in tbl_map:
+                        tbl = tbl_map[resource]
 
-                    cursor.execute(f"DELETE FROM {tbl} WHERE id = ?;", (rec_id,))
-                    details = f"Deleted record snapshot: {snapshot}"
-                    cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('DELETE', ?, ?, ?);",
-                                   (tbl, rec_id, details))
-                    conn.commit()
-                    sync_backup(conn)
-                    log_activity("DELETE", tbl, rec_id, details, snapshot)
-                    self.send_json({"success": True, "id": rec_id})
+                        cursor.execute(f"SELECT * FROM {tbl} WHERE id = ?;", (rec_id,))
+                        row = cursor.fetchone()
+                        snapshot = dict(row) if row else {}
+
+                        cursor.execute(f"DELETE FROM {tbl} WHERE id = ?;", (rec_id,))
+                        if cursor.rowcount == 0:
+                            self.send_json({"error": "Record not found"}, 404)
+                            return
+                        details = f"Deleted record snapshot: {snapshot}"
+                        cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('DELETE', ?, ?, ?);",
+                                       (tbl, rec_id, details))
+                        conn.commit()
+                        sync_backup(conn)
+                        log_activity("DELETE", tbl, rec_id, details, snapshot)
+                        self.send_json({"success": True, "id": rec_id, "version": DATA_VERSION})
+                    else:
+                        self.send_json({"error": "Unknown resource"}, 404)
                 else:
-                    self.send_json({"error": "Unknown resource"}, 404)
-            else:
-                self.send_json({"error": "Invalid DELETE path"}, 400)
+                    self.send_json({"error": "Invalid DELETE path"}, 400)
 
-        finally:
-            conn.close()
+            finally:
+                conn.close()
 
 def free_port(port=8080):
     import subprocess
@@ -719,12 +845,50 @@ def free_port(port=8080):
     except Exception:
         pass
 
-def run_server():
-    os.chdir(BASE_DIR)
-    free_port(PORT)
-    # Always ensure database tables exist and terminals are seeded.
-    # This uses force=False so it NEVER deletes existing user data.
-    # Safe to run on every startup — only creates what's missing.
+def _is_valid_sqlite(path):
+    if not os.path.exists(path) or os.path.getsize(path) < 4096:
+        return False
+    try:
+        chk = sqlite3.connect(path, timeout=10.0)
+        try:
+            res = chk.execute("PRAGMA integrity_check;").fetchone()
+            has_tbl = chk.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='loading_detention';"
+            ).fetchone()[0]
+            return bool(res and res[0] == "ok" and has_tbl > 0)
+        finally:
+            chk.close()
+    except Exception:
+        return False
+
+def prepare_database():
+    """Restore/initialize fast live SQLite database without overwriting user deletions."""
+    if IS_EXTERNAL_STORAGE:
+        for suffix in ("", "-wal", "-shm"):
+            p = DB_PATH + suffix
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+        base_db = os.path.join(BASE_DIR, "detention.db")
+        if _is_valid_sqlite(PERSISTENT_DB_PATH):
+            shutil.copy2(PERSISTENT_DB_PATH, DB_PATH)
+            print(f"[STORAGE] Loaded persistent database from {PERSISTENT_DB_PATH} -> {DB_PATH}")
+        elif os.path.exists(base_db):
+            shutil.copy2(base_db, DB_PATH)
+            print(f"[STORAGE] Seeded baseline database from {base_db} -> {DB_PATH}")
+
+        for bk_name in ("loading_backup.json", "unloading_backup.json", "terminals_backup.json"):
+            src = os.path.join(BASE_DIR, "backups", bk_name)
+            dst = os.path.join(BACKUP_DIR, bk_name)
+            if os.path.exists(src) and not os.path.exists(dst):
+                try:
+                    shutil.copy2(src, dst)
+                except Exception:
+                    pass
+
     import init_db
     init_db.DB_PATH = DB_PATH
     db_existed = os.path.exists(DB_PATH)
@@ -734,14 +898,15 @@ def run_server():
     else:
         print("[INIT] Existing database verified. User data preserved.")
 
-    # RESILIENT AUTO-RESTORE SAFETY CHECK:
-    # If loading or unloading table is empty (e.g. fresh container startup), auto-restore from backups!
+    # Auto-restore only if a table is empty AND was NOT intentionally emptied by user deletes/resets
     conn = get_db()
     try:
         c = conn.cursor()
+        restored_any = False
+
         c.execute("SELECT COUNT(*) FROM loading_detention;")
         load_count = c.fetchone()[0]
-        if load_count == 0:
+        if load_count == 0 and not _table_has_user_delete(c, "loading_detention"):
             bk_file = os.path.join(BACKUP_DIR, "loading_backup.json")
             init_file = os.path.join(BASE_DIR, "loading_initial.json")
             source_file = None
@@ -749,7 +914,7 @@ def run_server():
                 source_file = bk_file
             elif os.path.exists(init_file) and os.path.getsize(init_file) > 10:
                 source_file = init_file
-            
+
             if source_file:
                 print(f"[SAFETY RESTORE] loading_detention was empty. Auto-restoring from {os.path.basename(source_file)}...")
                 try:
@@ -771,16 +936,15 @@ def run_server():
                             item.get("remarks", "")
                         ))
                     conn.commit()
-                    sync_backup(conn)
+                    restored_any = True
                     log_activity("RESTORE", "loading_detention", "SYSTEM", f"Auto-restored {len(items)} records from {os.path.basename(source_file)}")
                     print(f"[SAFETY RESTORE] Successfully restored {len(items)} loading detention records.")
                 except Exception as ex:
                     print(f"[SAFETY RESTORE WARNING] Could not auto-restore: {ex}")
 
-        # Check unloading table
         c.execute("SELECT COUNT(*) FROM unloading_detention;")
         unload_count = c.fetchone()[0]
-        if unload_count == 0:
+        if unload_count == 0 and not _table_has_user_delete(c, "unloading_detention"):
             ubk_file = os.path.join(BACKUP_DIR, "unloading_backup.json")
             if os.path.exists(ubk_file) and os.path.getsize(ubk_file) > 10:
                 try:
@@ -803,25 +967,54 @@ def run_server():
                                 item.get("remarks", "")
                             ))
                         conn.commit()
-                        sync_backup(conn)
+                        restored_any = True
                         log_activity("RESTORE", "unloading_detention", "SYSTEM", f"Auto-restored {len(uitems)} records from unloading_backup.json")
                 except Exception as ex:
                     print(f"[SAFETY RESTORE WARNING] Could not auto-restore unloading: {ex}")
+
+        if restored_any or (IS_EXTERNAL_STORAGE and not os.path.exists(PERSISTENT_DB_PATH)):
+            sync_backup(conn)
     finally:
         conn.close()
 
+def run_server():
+    os.chdir(BASE_DIR)
+    if os.name == "nt":
+        free_port(PORT)
+
+    prepare_database()
+
+    def _flush_on_shutdown(signum, frame):
+        print(f"\n[SHUTDOWN] Signal {signum} received. Flushing snapshot...")
+        try:
+            with DB_LOCK:
+                c = get_db()
+                try:
+                    persist_db_snapshot(c)
+                finally:
+                    c.close()
+        except Exception as e:
+            print(f"[SHUTDOWN WARNING] {e}")
+        sys.exit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, _flush_on_shutdown)
+    except Exception:
+        pass
+
     handler = DetentionAPIHandler
-    socketserver.TCPServer.allow_reuse_address = True
     local_ip = get_local_ip()
     try:
-        with socketserver.TCPServer(("", PORT), handler) as httpd:
+        with http.server.ThreadingHTTPServer(("", PORT), handler) as httpd:
+            httpd.daemon_threads = True
             print("==================================================")
             print(" Railway Terminal Detention Management Server")
-            print(" Status: ONLINE (Port 8080)")
+            print(f" Status: ONLINE (Port {PORT} | Multi-Threaded)")
             print("==================================================")
             print(f" [Desktop App] : http://localhost:{PORT}")
             print(f" [Mobile Phone]: http://{local_ip}:{PORT}/mobile.html")
-            print(f" [Database]    : {DB_PATH}")
+            print(f" [Live DB]     : {DB_PATH}")
+            print(f" [Persistent]  : {PERSISTENT_DB_PATH} (Mounted: {HAS_PERSISTENT_STORAGE})")
             print(" [Engine]      : SQLite3 WAL Mode Active")
             print("==================================================")
             print(" Ready for connections. Press Ctrl+C to stop.")
@@ -833,7 +1026,8 @@ def run_server():
         print(f"\n[ERROR] Could not start server on port {PORT}: {e}")
         print("A process may already be using port 8080.")
         print("Please run 'stop.bat' or close any previous server windows, then try again.\n")
-        input("Press Enter to exit...")
+        if sys.stdin and sys.stdin.isatty():
+            input("Press Enter to exit...")
 
 if __name__ == "__main__":
     run_server()

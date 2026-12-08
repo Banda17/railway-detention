@@ -19,7 +19,21 @@ const STORAGE_KEYS = {
 };
 
 const DEFAULT_YEAR = 2026;
-let isServerMode = window.location.protocol.startsWith("http");
+const HAS_HTTP_ORIGIN = window.location.protocol.startsWith("http");
+let isServerMode = HAS_HTTP_ORIGIN;
+let hasLoadedFromServer = false;
+let serverInstanceId = null;
+let serverHasPersistentStorage = true;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { cache: "no-store", ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // Retro Web Audio Sound Effects
 class RetroSound {
@@ -289,9 +303,23 @@ function onPickerChosen(pickerEl, targetFieldId) {
   }
 }
 
-function openPhoneModal() {
+async function openPhoneModal() {
   sound.click();
   document.getElementById("phone-modal").classList.add("open");
+  if (HAS_HTTP_ORIGIN) {
+    try {
+      const res = await fetchWithTimeout("/api/network-info", {}, 4000);
+      if (res.ok) {
+        const info = await res.json();
+        const urlInput = document.getElementById("phone-wifi-url");
+        const qrImg = document.getElementById("phone-qr-img");
+        if (urlInput && info.mobileUrl) urlInput.value = info.mobileUrl;
+        if (qrImg && info.mobileUrl) {
+          qrImg.src = "https://api.qrserver.com/v1/create-qr-code/?size=140x140&data=" + encodeURIComponent(info.mobileUrl);
+        }
+      }
+    } catch (e) {}
+  }
 }
 
 function copyPhoneLink() {
@@ -396,18 +424,42 @@ function updateSyncStatusUI(status) {
 }
 
 async function checkServerSync(silent = true) {
-  if (!isServerMode || isSyncing) return;
+  if (!HAS_HTTP_ORIGIN || isSyncing) return;
   try {
-    const res = await fetch("/api/sync-status");
-    if (!res.ok) return;
+    const res = await fetchWithTimeout("/api/sync-status", {}, 6000);
+    if (!res.ok) {
+      updateSyncStatusUI("offline");
+      return;
+    }
     const info = await res.json();
-    if (currentDataVersion === null) {
+    isServerMode = true;
+    serverHasPersistentStorage = info.persistentStorage !== false;
+
+    const pendingOffline = JSON.parse(localStorage.getItem("win98_offline_queue") || "[]").length > 0;
+    if (pendingOffline) {
+      await syncOfflineRecordsToServer();
+    }
+
+    if (!hasLoadedFromServer) {
       currentDataVersion = info.version;
+      serverInstanceId = info.instanceId || null;
+      updateSyncStatusUI("syncing");
+      await loadAllData();
       updateSyncStatusUI("synced");
       return;
     }
-    if (info.version !== currentDataVersion) {
+
+    if (currentDataVersion === null) {
       currentDataVersion = info.version;
+      serverInstanceId = info.instanceId || null;
+      updateSyncStatusUI("synced");
+      return;
+    }
+
+    const instanceChanged = info.instanceId && serverInstanceId && info.instanceId !== serverInstanceId;
+    if (info.version !== currentDataVersion || instanceChanged) {
+      currentDataVersion = info.version;
+      serverInstanceId = info.instanceId || serverInstanceId;
       updateSyncStatusUI("syncing");
       await silentReloadData();
       updateSyncStatusUI("synced");
@@ -424,20 +476,20 @@ async function silentReloadData() {
   isSyncing = true;
   try {
     const [loadRes, unloadRes, termRes] = await Promise.all([
-      fetch("/api/loading").then(r => r.json()),
-      fetch("/api/unloading").then(r => r.json()),
-      fetch("/api/terminals").then(r => r.json()).catch(() => null)
+      fetchWithTimeout("/api/loading", {}, 8000).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }),
+      fetchWithTimeout("/api/unloading", {}, 8000).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }),
+      fetchWithTimeout("/api/terminals", {}, 8000).then(r => r.ok ? r.json() : null).catch(() => null)
     ]);
 
     if (loadRes && Array.isArray(loadRes)) loadingData = loadRes;
     if (unloadRes && Array.isArray(unloadRes)) unloadingData = unloadRes;
     if (termRes && Array.isArray(termRes)) terminals = termRes;
 
-    saveAllData();
+    saveAllData(true);
 
     // Only update view if user is not actively typing in modal
     const openModals = document.querySelectorAll(".modal-overlay.open");
-    const activeModal = Array.from(openModals).find(m => m.id === "detention-form-modal" || m.id === "terminal-modal");
+    const activeModal = Array.from(openModals).find(m => m.id === "detention-modal" || m.id === "terminal-modal");
     if (!activeModal) {
       renderActiveTab();
       updateStatusBar();
@@ -452,14 +504,18 @@ async function silentReloadData() {
 async function forceManualSync() {
   sound.click();
   updateSyncStatusUI("syncing");
+  if (HAS_HTTP_ORIGIN) isServerMode = true;
   try {
     await loadAllData();
-    const res = await fetch("/api/sync-status");
+    const res = await fetchWithTimeout("/api/sync-status", {}, 6000);
     if (res.ok) {
       const info = await res.json();
       currentDataVersion = info.version;
+      serverInstanceId = info.instanceId || null;
+      updateSyncStatusUI("synced");
+    } else {
+      updateSyncStatusUI("offline");
     }
-    updateSyncStatusUI("synced");
   } catch (e) {
     updateSyncStatusUI("offline");
   }
@@ -522,41 +578,54 @@ async function loadAllData() {
     cachedUnloading = JSON.parse(localStorage.getItem(STORAGE_KEYS.UNLOADING) || "[]");
   } catch (e) {}
 
-  if (isServerMode) {
+  if (HAS_HTTP_ORIGIN) {
     try {
-      const [termRes, loadRes, unloadRes, setRes] = await Promise.all([
-        fetch("/api/terminals").then(r => r.json()),
-        fetch("/api/loading").then(r => r.json()),
-        fetch("/api/unloading").then(r => r.json()),
-        fetch("/api/settings").then(r => r.json()).catch(() => ({}))
+      const [termRes, loadRes, unloadRes, setRes, syncRes] = await Promise.all([
+        fetchWithTimeout("/api/terminals", {}, 8000).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }),
+        fetchWithTimeout("/api/loading", {}, 8000).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }),
+        fetchWithTimeout("/api/unloading", {}, 8000).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }),
+        fetchWithTimeout("/api/settings", {}, 8000).then(r => r.ok ? r.json() : {}).catch(() => ({})),
+        fetchWithTimeout("/api/sync-status", {}, 6000).then(r => r.ok ? r.json() : null).catch(() => null)
       ]);
 
+      isServerMode = true;
+      hasLoadedFromServer = true;
       terminals = termRes || [];
       loadingData = loadRes || [];
       unloadingData = unloadRes || [];
 
-      // DATA RECOVERY GUARD:
-      // If server returned 0 records (e.g. serverless cold start / fresh container),
-      // but browser storage has records, auto-sync and restore to server!
-      let needReSync = false;
-      if (loadingData.length === 0 && cachedLoading.length > 0) {
-        console.warn(`[SAFETY] Server loading was empty. Restoring ${cachedLoading.length} records from browser cache.`);
-        loadingData = cachedLoading;
-        needReSync = true;
+      if (syncRes) {
+        currentDataVersion = syncRes.version;
+        serverInstanceId = syncRes.instanceId || null;
+        serverHasPersistentStorage = syncRes.persistentStorage !== false;
       }
-      if (unloadingData.length === 0 && cachedUnloading.length > 0) {
-        console.warn(`[SAFETY] Server unloading was empty. Restoring ${cachedUnloading.length} records from browser cache.`);
-        unloadingData = cachedUnloading;
-        needReSync = true;
+
+      // DATA RECOVERY GUARD (only when server lacks persistent volume OR returned completely empty on non-reset boot):
+      // When persistentStorage is true (local PC or mounted /mnt/data), server DB is authoritative so deletions stick!
+      let needReSync = false;
+      if (!serverHasPersistentStorage) {
+        const serverLoadIds = new Set(loadingData.map(x => x.id));
+        const missingLoading = cachedLoading.filter(x => x && x.id && !serverLoadIds.has(x.id));
+        if (missingLoading.length > 0 && !window._explicitResetConfirmed) {
+          loadingData = [...loadingData, ...missingLoading];
+          needReSync = true;
+        }
+        const serverUnloadIds = new Set(unloadingData.map(x => x.id));
+        const missingUnloading = cachedUnloading.filter(x => x && x.id && !serverUnloadIds.has(x.id));
+        if (missingUnloading.length > 0 && !window._explicitResetConfirmed) {
+          unloadingData = [...unloadingData, ...missingUnloading];
+          needReSync = true;
+        }
       }
 
       if (needReSync) {
-        fetch("/api/sync-cache", {
+        const syncResp = await fetchWithTimeout("/api/sync-cache", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ loading: loadingData, unloading: unloadingData })
-        }).catch(() => {});
-        recordClientActivity("RESTORE", `Auto-restored ${loadingData.length} loading and ${unloadingData.length} unloading records to server.`);
+        }, 8000).then(r => r.ok ? r.json() : null).catch(() => null);
+        if (syncResp && syncResp.version) currentDataVersion = syncResp.version;
+        recordClientActivity("RESTORE", `Auto-restored ${loadingData.length} loading and ${unloadingData.length} unloading records to ephemeral server.`);
       }
 
       if (setRes && setRes.theme_selected_color) {
@@ -565,15 +634,17 @@ async function loadAllData() {
 
       // Check and sync any offline queue
       await syncOfflineRecordsToServer();
-      saveAllData();
+      saveAllData(true);
+      updateSyncStatusUI("synced");
 
       populateTerminalDataList();
       renderActiveTab();
       updateStatusBar();
       return;
     } catch (e) {
-      console.warn("REST API unavailable. Falling back to local storage:", e);
+      console.warn("REST API temporarily unavailable. Using local storage cache:", e);
       isServerMode = false;
+      updateSyncStatusUI("offline");
     }
   }
 
@@ -616,17 +687,15 @@ function normalizeDatasetTimes(dataList) {
   });
 }
 
-function saveAllData() {
+function saveAllData(authoritativeFromServer = false) {
   try {
     if (terminals && terminals.length > 0) {
       localStorage.setItem(STORAGE_KEYS.TERMINALS, JSON.stringify(terminals));
     }
-    // CRITICAL FIX: Only overwrite cache if we have records, OR if user confirmed an explicit reset!
-    // Never allow an empty array to silently erase browser storage!
-    if (loadingData && (loadingData.length > 0 || window._explicitResetConfirmed)) {
+    if (loadingData && (authoritativeFromServer || loadingData.length > 0 || window._explicitResetConfirmed)) {
       localStorage.setItem(STORAGE_KEYS.LOADING, JSON.stringify(loadingData));
     }
-    if (unloadingData && (unloadingData.length > 0 || window._explicitResetConfirmed)) {
+    if (unloadingData && (authoritativeFromServer || unloadingData.length > 0 || window._explicitResetConfirmed)) {
       localStorage.setItem(STORAGE_KEYS.UNLOADING, JSON.stringify(unloadingData));
     }
   } catch (e) {
@@ -639,16 +708,30 @@ async function syncOfflineRecordsToServer() {
     const offlineQueue = JSON.parse(localStorage.getItem("win98_offline_queue") || "[]");
     if (offlineQueue.length === 0) return;
 
+    const remaining = [];
     for (const item of offlineQueue) {
-      const endpoint = item.type === "loading" ? "/api/loading" : "/api/unloading";
-      await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(item.payload)
-      });
+      const baseEndpoint = item.type === "loading" ? "/api/loading" : "/api/unloading";
+      const isPut = item.method === "PUT" && item.id;
+      const endpoint = isPut ? `${baseEndpoint}/${item.id}` : baseEndpoint;
+      try {
+        const res = await fetchWithTimeout(endpoint, {
+          method: isPut ? "PUT" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(item.payload)
+        }, 8000);
+        if (!res.ok) {
+          remaining.push(item);
+        }
+      } catch (err) {
+        remaining.push(item);
+      }
     }
-    localStorage.removeItem("win98_offline_queue");
-    console.log("Successfully synced offline queue to SQLite database.");
+    if (remaining.length === 0) {
+      localStorage.removeItem("win98_offline_queue");
+      console.log("Successfully synced offline queue to SQLite database.");
+    } else {
+      localStorage.setItem("win98_offline_queue", JSON.stringify(remaining));
+    }
   } catch (e) {
     console.warn("Could not sync offline queue:", e);
   }
@@ -781,11 +864,6 @@ async function downloadDatabaseJSONBackup() {
   } catch (e) {
     alert("Could not export backup: " + e.message);
   }
-}
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
 }
 
 function populateTerminalDataList() {
@@ -1386,48 +1464,53 @@ async function saveDetentionForm(event) {
 
   const endpoint = activeTab === "loading" ? "/api/loading" : "/api/unloading";
 
-  if (isServerMode) {
+  if (HAS_HTTP_ORIGIN) {
     try {
       let res;
       if (editingId) {
-        res = await fetch(`${endpoint}/${editingId}`, {
+        res = await fetchWithTimeout(`${endpoint}/${editingId}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
-        });
+        }, 8000);
       } else {
-        res = await fetch(endpoint, {
+        res = await fetchWithTimeout(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
-        });
+        }, 8000);
       }
 
       if (!res.ok) {
         throw new Error(`Server returned status ${res.status}`);
       }
+      const resData = await res.json().catch(() => ({}));
+      if (resData.version) currentDataVersion = resData.version;
+      isServerMode = true;
       recordClientActivity(editingId ? "UPDATE" : "INSERT", `${activeTab.toUpperCase()} S.No ${payload.sNo} (${payload.station}) Loco=${payload.outLocoNo}`);
       await loadAllData();
     } catch (err) {
       console.warn("Backend save failed, storing in offline queue:", err);
       // Fallback: save to local memory & offline queue
       const targetList = activeTab === "loading" ? loadingData : unloadingData;
+      const q = JSON.parse(localStorage.getItem("win98_offline_queue") || "[]");
       if (editingId) {
         const item = targetList.find(d => d.id === editingId);
         if (item) Object.assign(item, payload);
+        q.push({ type: activeTab, method: "PUT", id: editingId, payload });
       } else {
         const prefix = activeTab === "loading" ? "LD-" : "UD-";
         const newId = prefix + Date.now();
-        targetList.push({ id: newId, ...payload });
+        const newPayload = { id: newId, ...payload };
+        targetList.push(newPayload);
         selectedId = newId;
+        q.push({ type: activeTab, method: "POST", id: newId, payload: newPayload });
       }
-      // Save to offline queue
-      const q = JSON.parse(localStorage.getItem("win98_offline_queue") || "[]");
-      q.push({ type: activeTab, payload });
       localStorage.setItem("win98_offline_queue", JSON.stringify(q));
       saveAllData();
       renderActiveTab();
       updateStatusBar();
+      updateSyncStatusUI("offline");
       alert("⚠️ Server was offline. Your record was saved safely in browser memory and will automatically sync to SQLite once the server connects!");
     }
   } else {
@@ -1474,14 +1557,22 @@ function confirmDelete(id) {
 async function executeDelete() {
   if (!pendingDeleteId) return;
 
-  if (isServerMode) {
+  if (HAS_HTTP_ORIGIN && isServerMode) {
     let endpoint = "";
     if (activeTab === "master") endpoint = `/api/terminals/${pendingDeleteId}`;
     else if (activeTab === "loading") endpoint = `/api/loading/${pendingDeleteId}`;
     else if (activeTab === "unloading") endpoint = `/api/unloading/${pendingDeleteId}`;
 
-    recordClientActivity("DELETE", `Deleted ${activeTab.toUpperCase()} record ID=${pendingDeleteId}`);
-    await fetch(endpoint, { method: "DELETE" }).catch(() => {});
+    try {
+      const delRes = await fetchWithTimeout(endpoint, { method: "DELETE" }, 8000);
+      if (delRes.ok) {
+        const delData = await delRes.json().catch(() => ({}));
+        if (delData.version) currentDataVersion = delData.version;
+        recordClientActivity("DELETE", `Deleted ${activeTab.toUpperCase()} record ID=${pendingDeleteId}`);
+      }
+    } catch (e) {
+      console.warn("Delete failed on server:", e);
+    }
     if (selectedId === pendingDeleteId) selectedId = null;
     pendingDeleteId = null;
     await loadAllData();

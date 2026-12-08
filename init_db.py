@@ -96,12 +96,21 @@ INITIAL_TERMINALS = [
 ]
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+    except Exception:
+        try:
+            conn.execute("PRAGMA journal_mode = DELETE;")
+        except Exception:
+            pass
+    try:
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA cache_size = -64000;") # 64MB Cache
+        conn.execute("PRAGMA temp_store = MEMORY;")
+    except Exception:
+        pass
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA cache_size = -64000;") # 64MB Cache
-    conn.execute("PRAGMA temp_store = MEMORY;")
     conn.row_factory = sqlite3.Row
     return conn
 

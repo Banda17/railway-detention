@@ -794,6 +794,23 @@
     // Base API URL
     const API_BASE = window.location.origin;
 
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { cache: 'no-store', ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    // Real-Time Cross-Device Sync (Instant sync with Desktop)
+    let currentMobileVersion = null;
+    let mobileInstanceId = null;
+    let mobileHasLoadedFromServer = false;
+    let mobileHasPersistentStorage = true;
+    let isMobileSyncing = false;
+
     // Initialization
     window.addEventListener('DOMContentLoaded', async () => {
       await loadMasterStations();
@@ -802,27 +819,37 @@
       startMobileLiveSync();
     });
 
-    // Real-Time Cross-Device Sync (Instant sync with Desktop)
-    let currentMobileVersion = null;
-    let isMobileSyncing = false;
-
     async function checkMobileSync() {
       if (isMobileSyncing) return;
       try {
-        const res = await fetch(`${API_BASE}/api/sync-status`);
-        if (!res.ok) return;
-        const info = await res.json();
-        if (currentMobileVersion === null) {
-          currentMobileVersion = info.version;
+        const res = await fetchWithTimeout(`${API_BASE}/api/sync-status`, {}, 6000);
+        if (!res.ok) {
+          document.getElementById('networkText').textContent = 'Offline';
           return;
         }
-        if (info.version !== currentMobileVersion) {
-          currentMobileVersion = info.version;
-          isMobileSyncing = true;
-          await refreshRecords();
-          isMobileSyncing = false;
+        const info = await res.json();
+        mobileHasPersistentStorage = info.persistentStorage !== false;
+
+        const q = JSON.parse(localStorage.getItem('mobile_offline_queue') || '[]');
+        if (q.length > 0) {
+          await syncMobileOfflineQueue();
         }
-      } catch (e) {}
+
+        const instanceChanged = info.instanceId && mobileInstanceId && info.instanceId !== mobileInstanceId;
+        if (!mobileHasLoadedFromServer || currentMobileVersion === null || info.version !== currentMobileVersion || instanceChanged) {
+          isMobileSyncing = true;
+          try {
+            document.getElementById('networkText').textContent = 'Syncing...';
+            await refreshRecords();
+          } finally {
+            isMobileSyncing = false;
+          }
+        } else {
+          document.getElementById('networkText').textContent = 'Live Synced';
+        }
+      } catch (e) {
+        document.getElementById('networkText').textContent = 'Offline';
+      }
     }
 
     function startMobileLiveSync() {
@@ -930,40 +957,47 @@
     // Refresh Records from API
     async function refreshRecords() {
       try {
-        const [lRes, uRes] = await Promise.all([
-          fetch(`${API_BASE}/api/loading`),
-          fetch(`${API_BASE}/api/unloading`)
+        const [lRes, uRes, sRes] = await Promise.all([
+          fetchWithTimeout(`${API_BASE}/api/loading`, {}, 8000),
+          fetchWithTimeout(`${API_BASE}/api/unloading`, {}, 8000),
+          fetchWithTimeout(`${API_BASE}/api/sync-status`, {}, 6000).catch(() => null)
         ]);
 
-        if (lRes.ok) {
-          const fetchedL = await lRes.json();
-          const cachedL = JSON.parse(localStorage.getItem('mobile_mirror_loading') || '[]');
-          if ((!fetchedL || fetchedL.length === 0) && cachedL.length > 0) {
-            console.warn('[MOBILE SAFETY] Server empty. Restoring phone mirror to server...');
-            loadingRecords = cachedL;
-            fetch(`${API_BASE}/api/sync-cache`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ loading: cachedL })
-            }).catch(() => {});
-          } else {
-            loadingRecords = fetchedL || [];
-          }
+        if (!lRes.ok || !uRes.ok) {
+          throw new Error(`HTTP ${lRes.status}/${uRes.status}`);
         }
 
-        if (uRes.ok) {
-          const fetchedU = await uRes.json();
+        const fetchedL = await lRes.json();
+        const fetchedU = await uRes.json();
+        const syncInfo = (sRes && sRes.ok) ? await sRes.json() : null;
+
+        mobileHasLoadedFromServer = true;
+        if (syncInfo) {
+          currentMobileVersion = syncInfo.version;
+          mobileInstanceId = syncInfo.instanceId || null;
+          mobileHasPersistentStorage = syncInfo.persistentStorage !== false;
+        }
+
+        loadingRecords = Array.isArray(fetchedL) ? fetchedL : [];
+        unloadingRecords = Array.isArray(fetchedU) ? fetchedU : [];
+
+        // Only restore cached entries if the server is running in ephemeral (non-persistent) mode
+        if (!mobileHasPersistentStorage) {
+          const cachedL = JSON.parse(localStorage.getItem('mobile_mirror_loading') || '[]');
           const cachedU = JSON.parse(localStorage.getItem('mobile_mirror_unloading') || '[]');
-          if ((!fetchedU || fetchedU.length === 0) && cachedU.length > 0) {
-            console.warn('[MOBILE SAFETY] Server empty. Restoring phone mirror to server...');
-            unloadingRecords = cachedU;
-            fetch(`${API_BASE}/api/sync-cache`, {
+          const srvLIds = new Set(loadingRecords.map(x => x.id));
+          const srvUIds = new Set(unloadingRecords.map(x => x.id));
+          const missL = cachedL.filter(x => x && x.id && !srvLIds.has(x.id));
+          const missU = cachedU.filter(x => x && x.id && !srvUIds.has(x.id));
+          if (missL.length > 0 || missU.length > 0) {
+            loadingRecords = [...loadingRecords, ...missL];
+            unloadingRecords = [...unloadingRecords, ...missU];
+            const syncResp = await fetchWithTimeout(`${API_BASE}/api/sync-cache`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ unloading: cachedU })
-            }).catch(() => {});
-          } else {
-            unloadingRecords = fetchedU || [];
+              body: JSON.stringify({ loading: loadingRecords, unloading: unloadingRecords })
+            }, 8000).then(r => r.ok ? r.json() : null).catch(() => null);
+            if (syncResp && syncResp.version) currentMobileVersion = syncResp.version;
           }
         }
 
@@ -978,17 +1012,14 @@
 
         document.getElementById('dbStatusText').textContent = '● SQLite Database: Connected (Ready)';
         document.getElementById('dbStatusText').style.color = '#006600';
+        document.getElementById('networkText').textContent = 'Live Synced';
 
-        // Save local mirror safely (never overwrite non-empty cache with empty array)
-        if (loadingRecords.length > 0) {
-          localStorage.setItem('mobile_mirror_loading', JSON.stringify(loadingRecords));
-        }
-        if (unloadingRecords.length > 0) {
-          localStorage.setItem('mobile_mirror_unloading', JSON.stringify(unloadingRecords));
-        }
+        // Keep local mirror aligned with server state
+        localStorage.setItem('mobile_mirror_loading', JSON.stringify(loadingRecords));
+        localStorage.setItem('mobile_mirror_unloading', JSON.stringify(unloadingRecords));
 
         if (currentTab === 'view') {
-          loadViewRecords();
+          filterViewRecords();
         }
       } catch (err) {
         console.error('Error fetching records, using local mirror:', err);
@@ -1007,8 +1038,9 @@
 
         document.getElementById('dbStatusText').textContent = '⚠️ Server offline - Using local storage';
         document.getElementById('dbStatusText').style.color = '#cc0000';
+        document.getElementById('networkText').textContent = 'Offline';
         if (currentTab === 'view') {
-          loadViewRecords();
+          filterViewRecords();
         }
       }
     }
@@ -1016,17 +1048,27 @@
     async function syncMobileOfflineQueue() {
       const q = JSON.parse(localStorage.getItem('mobile_offline_queue') || '[]');
       if (q.length === 0) return;
+      const remaining = [];
       for (const item of q) {
-        const ep = item.type === 'loading' ? '/api/loading' : '/api/unloading';
+        const baseEp = item.type === 'loading' ? '/api/loading' : '/api/unloading';
+        const isPut = item.method === 'PUT' && item.id;
+        const ep = isPut ? `${baseEp}/${item.id}` : baseEp;
         try {
-          await fetch(`${API_BASE}${ep}`, {
-            method: 'POST',
+          const res = await fetchWithTimeout(`${API_BASE}${ep}`, {
+            method: isPut ? 'PUT' : 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(item.payload)
-          });
-        } catch (e) {}
+          }, 8000);
+          if (!res.ok) remaining.push(item);
+        } catch (e) {
+          remaining.push(item);
+        }
       }
-      localStorage.removeItem('mobile_offline_queue');
+      if (remaining.length === 0) {
+        localStorage.removeItem('mobile_offline_queue');
+      } else {
+        localStorage.setItem('mobile_offline_queue', JSON.stringify(remaining));
+      }
     }
 
     // Suggest next serial number
@@ -1144,13 +1186,15 @@
       };
 
       try {
-        const res = await fetch(`${API_BASE}${endpoint}`, {
+        const res = await fetchWithTimeout(`${API_BASE}${endpoint}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        }, 8000);
 
         if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.version) currentMobileVersion = data.version;
           showBanner(`Saved S.No ${payload.sNo} (${payload.station}) to ${rType} detention!`, true);
           clearEnterForm();
           await refreshRecords();
@@ -1163,7 +1207,7 @@
         const q = JSON.parse(localStorage.getItem('mobile_offline_queue') || '[]');
         payload.id = (rType === 'loading' ? 'LD-' : 'UD-') + Date.now();
         payload._offline = true;
-        q.push({ type: rType, payload });
+        q.push({ type: rType, method: 'POST', id: payload.id, payload });
         localStorage.setItem('mobile_offline_queue', JSON.stringify(q));
 
         if (rType === 'loading') loadingRecords.push(payload);
@@ -1309,13 +1353,15 @@
       };
 
       try {
-        const res = await fetch(`${API_BASE}${endpoint}`, {
+        const res = await fetchWithTimeout(`${API_BASE}${endpoint}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        }, 8000);
 
         if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.version) currentMobileVersion = data.version;
           closeEditModal();
           showBanner(`Record #${payload.sNo} (${payload.station}) updated successfully!`, true);
           await refreshRecords();
@@ -1341,11 +1387,13 @@
 
       const endpoint = recType === 'loading' ? `/api/loading/${recId}` : `/api/unloading/${recId}`;
       try {
-        const res = await fetch(`${API_BASE}${endpoint}`, {
+        const res = await fetchWithTimeout(`${API_BASE}${endpoint}`, {
           method: 'DELETE'
-        });
+        }, 8000);
 
         if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.version) currentMobileVersion = data.version;
           closeEditModal();
           showBanner(`Record #${sNo} was deleted.`, true);
           await refreshRecords();
