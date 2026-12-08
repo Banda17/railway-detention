@@ -196,11 +196,13 @@ def persist_db_snapshot(conn):
     if os.path.abspath(DB_PATH) == os.path.abspath(PERSISTENT_DB_PATH):
         return
     try:
+        if conn.in_transaction:
+            conn.commit()
         os.makedirs(os.path.dirname(PERSISTENT_DB_PATH), exist_ok=True)
         local_snap = os.path.join(tempfile.gettempdir(), f"detention_snap_{os.getpid()}.db")
         if os.path.exists(local_snap):
             os.remove(local_snap)
-        snap_conn = sqlite3.connect(local_snap, timeout=30.0)
+        snap_conn = sqlite3.connect(local_snap, timeout=15.0)
         try:
             conn.backup(snap_conn)
         finally:
@@ -250,8 +252,7 @@ def _purge_deleted_rows(conn):
     for tbl in ("loading_detention", "unloading_detention", "terminals"):
         cursor.execute(f"DELETE FROM {tbl} WHERE id IN (SELECT id FROM deleted_records WHERE table_name = ?);", (tbl,))
         purged += cursor.rowcount
-    if purged > 0:
-        conn.commit()
+    conn.commit()
     return purged
 
 def sync_backup(conn):
@@ -810,6 +811,46 @@ class DetentionAPIHandler(http.server.SimpleHTTPRequestHandler):
                         log_activity("SYNC", "CACHE_RESTORE", "CLIENT", msg)
 
                     self.send_json({"success": True, "version": DATA_VERSION, "deletedIds": _get_deleted_map(cursor), "restoredLoading": restored_loading, "restoredUnloading": restored_unloading})
+
+                elif path == "/api/bulk-delete":
+                    if not self._is_admin_authorized(cursor):
+                        self.send_json({"error": "Admin Mode required to bulk delete records"}, 403)
+                        return
+
+                    resource = body.get("resource", "")
+                    ids = body.get("ids", [])
+                    tbl_map = {
+                        "terminals": "terminals",
+                        "loading": "loading_detention",
+                        "unloading": "unloading_detention"
+                    }
+                    if resource not in tbl_map:
+                        self.send_json({"error": "Unknown resource"}, 400)
+                        return
+                    if not isinstance(ids, list) or len(ids) == 0:
+                        self.send_json({"error": "No record IDs provided"}, 400)
+                        return
+
+                    tbl = tbl_map[resource]
+                    clean_ids = [str(i).strip() for i in ids if i]
+                    deleted_count = 0
+                    for rec_id in clean_ids:
+                        cursor.execute("INSERT OR IGNORE INTO deleted_records (id, table_name) VALUES (?, ?);", (rec_id, tbl))
+                        cursor.execute(f"DELETE FROM {tbl} WHERE id = ?;", (rec_id,))
+                        deleted_count += cursor.rowcount
+
+                    details = f"ADMIN bulk permanently deleted {deleted_count} records ({len(clean_ids)} IDs) from {tbl}"
+                    cursor.execute("INSERT INTO audit_log (action, table_name, record_id, details) VALUES ('DELETE', ?, ?, ?);",
+                                   (tbl, f"BULK({len(clean_ids)})", details))
+                    conn.commit()
+                    sync_backup(conn)
+                    log_activity("DELETE", tbl, f"BULK({len(clean_ids)})", details)
+                    self.send_json({
+                        "success": True,
+                        "deletedCount": deleted_count,
+                        "version": DATA_VERSION,
+                        "deletedIds": _get_deleted_map(cursor)
+                    })
 
                 else:
                     self.send_json({"error": "Unknown POST endpoint"}, 404)

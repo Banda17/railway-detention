@@ -173,6 +173,8 @@ let unloadingData = [];
 let selectedId = null;
 let editingId = null;
 let pendingDeleteId = null;
+let selectedRowIds = new Set();
+let pendingBulkDeleteIds = null;
 
 let searchQueries = {
   loading: "",
@@ -468,13 +470,15 @@ function updateLiveDetentionCalc() {
 // APP INITIALIZATION & SQLITE REST API INTEGRATION
 // ==========================================================================
 
-function updateAdminUI() {
+function updateAdminUI(rerender = false) {
   const btn = document.getElementById("btn-admin-mode");
   const icon = document.getElementById("admin-mode-icon");
   const txt = document.getElementById("admin-mode-text");
   const delCount = document.getElementById("admin-deleted-count");
   const unlockPanel = document.getElementById("admin-unlock-panel");
   const activePanel = document.getElementById("admin-active-panel");
+  const btnSelectAll = document.getElementById("btn-toolbar-select-all");
+  const btnBulkDel = document.getElementById("btn-toolbar-bulk-delete");
 
   if (icon) icon.textContent = isAdminMode ? "🔓" : "🔒";
   if (txt) txt.textContent = isAdminMode ? "Admin: ON" : "Admin: OFF";
@@ -482,9 +486,20 @@ function updateAdminUI() {
     btn.style.background = isAdminMode ? "#dcfce7" : "";
     btn.style.color = isAdminMode ? "#166534" : "";
     btn.title = isAdminMode
-      ? "Admin Mode ACTIVE: Deletions are permanent and never reflect again"
-      : "Admin Mode OFF: Click to unlock permanent delete & reset";
+      ? "Admin Mode ACTIVE: Select rows & delete permanently (never reflects again)"
+      : "Admin Mode OFF: Click to unlock permanent delete & select all";
   }
+  if (btnSelectAll) btnSelectAll.style.display = isAdminMode ? "inline-flex" : "none";
+  if (btnBulkDel) btnBulkDel.style.display = isAdminMode ? "inline-flex" : "none";
+  document.querySelectorAll(".admin-select-col").forEach(el => {
+    el.style.display = isAdminMode ? "table-cell" : "none";
+  });
+
+  if (!isAdminMode) {
+    selectedRowIds.clear();
+  }
+  updateBulkSelectionUI();
+
   if (delCount) {
     const totalDel = (deletedTombstones.loading_detention?.length || 0)
       + (deletedTombstones.unloading_detention?.length || 0)
@@ -494,6 +509,9 @@ function updateAdminUI() {
   if (unlockPanel && activePanel) {
     unlockPanel.style.display = isAdminMode ? "none" : "block";
     activePanel.style.display = isAdminMode ? "block" : "none";
+  }
+  if (rerender && typeof renderActiveTab === "function") {
+    renderActiveTab();
   }
 }
 
@@ -549,7 +567,7 @@ async function submitAdminUnlock(event) {
   adminPinSession = pin;
   isAdminMode = true;
   sessionStorage.setItem("win98_admin_pin", pin);
-  updateAdminUI();
+  updateAdminUI(true);
   closeModal("admin-modal");
   recordClientActivity("ADMIN", "Admin Mode unlocked.");
   sound.alert();
@@ -566,8 +584,10 @@ function lockAdminMode() {
   adminPinSession = "";
   isAdminMode = false;
   pendingAdminAction = null;
+  selectedRowIds.clear();
+  pendingBulkDeleteIds = null;
   sessionStorage.removeItem("win98_admin_pin");
-  updateAdminUI();
+  updateAdminUI(true);
   closeModal("admin-modal");
   recordClientActivity("ADMIN", "Admin Mode locked.");
 }
@@ -1138,6 +1158,7 @@ function switchTab(tabKey) {
   sound.click();
   activeTab = tabKey;
   selectedId = null;
+  selectedRowIds.clear();
 
   document.querySelectorAll(".tab-btn").forEach(btn => {
     btn.classList.toggle("active", btn.getAttribute("data-tab") === tabKey);
@@ -1190,6 +1211,93 @@ function updateTabCounts() {
   if (countMaster) countMaster.textContent = terminals.length;
 }
 
+function getFilteredListForTab(tab) {
+  if (tab === "master") {
+    let list = [...terminals];
+    if (masterFilter.type === "category") list = list.filter(t => t.category === masterFilter.value);
+    else if (masterFilter.type === "subcategory") list = list.filter(t => t.subcategory === masterFilter.value);
+    if (masterFilter.status === "active") list = list.filter(t => t.active);
+    else if (masterFilter.status === "inactive") list = list.filter(t => !t.active);
+    const q = (searchQueries.master || "").toLowerCase().trim();
+    if (q) {
+      list = list.filter(t =>
+        t.code.toLowerCase().includes(q) ||
+        t.name.toLowerCase().includes(q) ||
+        (t.servingStation && t.servingStation.toLowerCase().includes(q)) ||
+        t.subcategory.toLowerCase().includes(q) ||
+        t.category.toLowerCase().includes(q)
+      );
+    }
+    return list;
+  }
+  const source = tab === "loading" ? loadingData : unloadingData;
+  let list = [...source];
+  const query = (searchQueries[tab] || "").toLowerCase().trim();
+  if (query) {
+    list = list.filter(item => Object.values(item).some(val => String(val || "").toLowerCase().includes(query)));
+  }
+  return list;
+}
+
+function updateBulkSelectionUI() {
+  const countEl = document.getElementById("bulk-delete-count");
+  const btnBulkDel = document.getElementById("btn-toolbar-bulk-delete");
+  const selectAllText = document.getElementById("select-all-btn-text");
+  const visibleList = getFilteredListForTab(activeTab);
+
+  const activeAllIds = new Set((activeTab === "loading" ? loadingData : activeTab === "unloading" ? unloadingData : terminals).map(r => r.id));
+  for (const id of Array.from(selectedRowIds)) {
+    if (!activeAllIds.has(id)) selectedRowIds.delete(id);
+  }
+
+  const count = selectedRowIds.size;
+  if (countEl) countEl.textContent = count;
+  if (btnBulkDel) btnBulkDel.disabled = count === 0;
+
+  const allVisibleSelected = visibleList.length > 0 && visibleList.every(r => selectedRowIds.has(r.id));
+  const hdrCb = document.getElementById(`select-all-${activeTab}`);
+  if (hdrCb) {
+    hdrCb.checked = allVisibleSelected;
+    hdrCb.indeterminate = !allVisibleSelected && visibleList.some(r => selectedRowIds.has(r.id));
+  }
+  if (selectAllText) {
+    selectAllText.textContent = allVisibleSelected ? "Deselect All" : "Select All";
+  }
+}
+
+function toggleRowSelection(id, checked) {
+  sound.click();
+  if (checked) selectedRowIds.add(id);
+  else selectedRowIds.delete(id);
+  updateBulkSelectionUI();
+}
+
+function toggleSelectAllRows(tab, checked) {
+  if (!isAdminMode) {
+    openAdminModal(() => toggleSelectAllRows(tab, true));
+    return;
+  }
+  sound.click();
+  const visible = getFilteredListForTab(tab);
+  if (checked) {
+    visible.forEach(r => selectedRowIds.add(r.id));
+  } else {
+    visible.forEach(r => selectedRowIds.delete(r.id));
+  }
+  renderActiveTab();
+  updateBulkSelectionUI();
+}
+
+function toggleSelectAllActiveTab() {
+  if (!isAdminMode) {
+    openAdminModal(() => toggleSelectAllActiveTab());
+    return;
+  }
+  const visible = getFilteredListForTab(activeTab);
+  const allSelected = visible.length > 0 && visible.every(r => selectedRowIds.has(r.id));
+  toggleSelectAllRows(activeTab, !allSelected);
+}
+
 // Detention Tables Rendering
 function renderDetentionTable(type, dataList, tbodyId) {
   const tbody = document.getElementById(tbodyId);
@@ -1227,23 +1335,31 @@ function renderDetentionTable(type, dataList, tbodyId) {
   if (list.length === 0) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="13" style="text-align: center; padding: 40px; color: #666;">
+        <td colspan="${isAdminMode ? 14 : 13}" style="text-align: center; padding: 40px; color: #666;">
           <div style="font-size: 24px; margin-bottom: 6px;">📋</div>
           No ${type.toUpperCase()} detention records found matching your filter.<br>
           Click <strong>New ${type === 'loading' ? 'Loading' : 'Unloading'} Record</strong> to add an entry.
         </td>
       </tr>
     `;
+    updateBulkSelectionUI();
     return;
   }
 
   tbody.innerHTML = list.map((item, idx) => {
     const isSelected = item.id === selectedId;
+    const isChecked = selectedRowIds.has(item.id);
+    const adminCell = isAdminMode
+      ? `<td class="admin-select-col" style="text-align: center; width: 30px;" onclick="event.stopPropagation()">
+           <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleRowSelection('${item.id}', this.checked)" title="Select row for permanent deletion" />
+         </td>`
+      : "";
     return `
       <tr class="${isSelected ? 'selected' : ''}" 
           data-id="${item.id}"
           onclick="handleRowClick('${item.id}', this)"
           ondblclick="openEditModal('${item.id}')">
+        ${adminCell}
         <td style="text-align: center; width: 45px; font-weight: bold;">${item.sNo || (idx + 1)}</td>
         <td class="station-cell" style="width: 140px;">${escapeHtml(item.station || '')}</td>
         <td class="time-cell" style="width: 125px;">${escapeHtml(item.arrlTime || '')}</td>
@@ -1265,6 +1381,7 @@ function renderDetentionTable(type, dataList, tbodyId) {
       </tr>
     `;
   }).join("");
+  updateBulkSelectionUI();
 }
 
 // Master Terminals Rendering
@@ -1407,21 +1524,29 @@ function renderMasterTable() {
   if (list.length === 0) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="9" style="text-align: center; padding: 30px; color: #666;">
+        <td colspan="${isAdminMode ? 10 : 9}" style="text-align: center; padding: 30px; color: #666;">
           No master terminals match the filter.
         </td>
       </tr>
     `;
+    updateBulkSelectionUI();
     return;
   }
 
   tbody.innerHTML = list.map((item, idx) => {
     const isSelected = item.id === selectedId;
+    const isChecked = selectedRowIds.has(item.id);
+    const adminCell = isAdminMode
+      ? `<td class="admin-select-col" style="text-align: center; width: 30px;" onclick="event.stopPropagation()">
+           <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleRowSelection('${item.id}', this.checked)" title="Select terminal for permanent deletion" />
+         </td>`
+      : "";
     return `
       <tr class="${isSelected ? 'selected' : ''} ${!item.active ? 'inactive-row' : ''}" 
           data-id="${item.id}" 
           onclick="handleRowClick('${item.id}', this)"
           ondblclick="openEditModal('${item.id}')">
+        ${adminCell}
         <td style="text-align: center; width: 40px;" onclick="event.stopPropagation()">
           <input type="checkbox" ${item.active ? 'checked' : ''} onchange="toggleMasterTerminalActive('${item.id}')" title="Check to Activate / Uncheck to Deactivate">
         </td>
@@ -1452,6 +1577,7 @@ function renderMasterTable() {
       </tr>
     `;
   }).join("");
+  updateBulkSelectionUI();
 }
 
 function handleRowClick(id, rowEl) {
@@ -1800,6 +1926,7 @@ function confirmDelete(id) {
     return;
   }
 
+  pendingBulkDeleteIds = null;
   pendingDeleteId = targetId;
 
   if (activeTab === "master") {
@@ -1817,16 +1944,83 @@ function confirmDelete(id) {
   sound.alert();
 }
 
+function confirmBulkDelete() {
+  if (!isAdminMode) {
+    openAdminModal(() => confirmBulkDelete());
+    return;
+  }
+  const ids = Array.from(selectedRowIds);
+  if (ids.length === 0) {
+    alert("Please select at least one row or click 'Select All' first.");
+    return;
+  }
+  pendingDeleteId = null;
+  pendingBulkDeleteIds = ids;
+  document.getElementById("delete-item-desc").textContent =
+    `${ids.length} SELECTED ${activeTab.toUpperCase()} RECORD${ids.length > 1 ? 'S' : ''} (Permanent Delete — will never reflect again)`;
+  document.getElementById("delete-modal").classList.add("open");
+  sound.alert();
+}
+
 async function executeDelete() {
-  if (!pendingDeleteId) return;
+  if (!pendingDeleteId && (!pendingBulkDeleteIds || pendingBulkDeleteIds.length === 0)) return;
   if (!isAdminMode) {
     closeModal("delete-modal");
-    openAdminModal(() => confirmDelete(pendingDeleteId));
+    openAdminModal(() => pendingBulkDeleteIds ? confirmBulkDelete() : confirmDelete(pendingDeleteId));
     return;
   }
 
   const tblMap = { master: "terminals", loading: "loading_detention", unloading: "unloading_detention" };
   const tblName = tblMap[activeTab];
+
+  // Bulk delete mode
+  if (pendingBulkDeleteIds && pendingBulkDeleteIds.length > 0) {
+    const idsToDelete = [...pendingBulkDeleteIds];
+    if (HAS_HTTP_ORIGIN && isServerMode) {
+      try {
+        const res = await fetchWithTimeout("/api/bulk-delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Pin": adminPinSession },
+          body: JSON.stringify({ resource: activeTab, ids: idsToDelete })
+        }, 12000);
+        if (res.status === 403) {
+          alert("❌ Admin PIN expired or invalid. Please unlock Admin Mode again.");
+          lockAdminMode();
+          closeModal("delete-modal");
+          return;
+        }
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.version) currentDataVersion = data.version;
+          if (data.deletedIds) mergeDeletedTombstones(data.deletedIds);
+          idsToDelete.forEach(id => addDeletedTombstone(tblName, id));
+          recordClientActivity("DELETE", `ADMIN bulk permanently deleted ${idsToDelete.length} ${activeTab.toUpperCase()} records`);
+        }
+      } catch (e) {
+        console.warn("Bulk delete failed on server:", e);
+      }
+      if (idsToDelete.includes(selectedId)) selectedId = null;
+      selectedRowIds.clear();
+      pendingBulkDeleteIds = null;
+      await loadAllData();
+    } else {
+      idsToDelete.forEach(id => addDeletedTombstone(tblName, id));
+      if (activeTab === "master") terminals.forEach((t, i) => t.sNo = i + 1);
+      if (idsToDelete.includes(selectedId)) selectedId = null;
+      selectedRowIds.clear();
+      pendingBulkDeleteIds = null;
+      saveAllData(true);
+      populateTerminalDataList();
+      renderActiveTab();
+    }
+    closeModal("delete-modal");
+    updateToolbarState();
+    updateBulkSelectionUI();
+    updateStatusBar();
+    sound.click();
+    return;
+  }
+
   const delId = pendingDeleteId;
 
   if (HAS_HTTP_ORIGIN && isServerMode) {
@@ -1857,6 +2051,7 @@ async function executeDelete() {
       console.warn("Delete failed on server:", e);
     }
     if (selectedId === delId) selectedId = null;
+    selectedRowIds.delete(delId);
     pendingDeleteId = null;
     await loadAllData();
   } else {
@@ -1866,6 +2061,7 @@ async function executeDelete() {
     }
 
     if (selectedId === delId) selectedId = null;
+    selectedRowIds.delete(delId);
     pendingDeleteId = null;
 
     saveAllData(true);
@@ -1875,6 +2071,7 @@ async function executeDelete() {
 
   closeModal("delete-modal");
   updateToolbarState();
+  updateBulkSelectionUI();
   updateStatusBar();
   sound.click();
 }

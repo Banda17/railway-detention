@@ -632,6 +632,17 @@
           <button class="win-btn" onclick="refreshRecords()">↺ Refresh</button>
         </div>
 
+        <!-- Admin Mode Bulk Selection Bar -->
+        <div id="mobileAdminBulkBar" style="display: none; margin-bottom: 8px; padding: 6px 8px; background: #ecfdf5; border: 2px solid #059669; gap: 8px; align-items: center; justify-content: space-between;">
+          <label style="display: flex; align-items: center; gap: 6px; font-weight: bold; font-size: 12px; cursor: pointer;">
+            <input type="checkbox" id="mobileSelectAllCb" onchange="toggleMobileSelectAll(this.checked)">
+            <span id="mobileSelectAllText">Select All</span>
+          </label>
+          <button type="button" id="mobileBulkDeleteBtn" class="win-btn win-btn-danger" style="min-height: 30px; padding: 4px 10px; font-size: 12px;" onclick="handleMobileBulkDelete()" disabled>
+            🗑️ Delete (<span id="mobileBulkCount">0</span>)
+          </button>
+        </div>
+
         <!-- Cards / Table container -->
         <div id="recordsContainer">
           <!-- Populated by JS -->
@@ -924,6 +935,7 @@
       const cnt = document.getElementById('mobileDeletedCount');
       const uPanel = document.getElementById('mobileAdminUnlockPanel');
       const aPanel = document.getElementById('mobileAdminActivePanel');
+      const bulkBar = document.getElementById('mobileAdminBulkBar');
       if (btn) {
         btn.textContent = isMobileAdmin ? '🔓 Admin' : '🔒 Admin';
         btn.style.background = isMobileAdmin ? '#d4edda' : '';
@@ -931,6 +943,13 @@
       if (delBtn) {
         delBtn.textContent = isMobileAdmin ? '🗑️ Delete' : '🔒 Delete';
       }
+      if (bulkBar) {
+        bulkBar.style.display = isMobileAdmin ? 'flex' : 'none';
+      }
+      if (!isMobileAdmin) {
+        mobileSelectedIds.clear();
+      }
+      updateMobileBulkUI();
       if (cnt) {
         cnt.textContent = (mobileDeletedTombstones.loading_detention?.length || 0)
           + (mobileDeletedTombstones.unloading_detention?.length || 0)
@@ -981,6 +1000,7 @@
       isMobileAdmin = true;
       sessionStorage.setItem('mobile_admin_pin', pin);
       updateMobileAdminUI();
+      if (currentTab === 'view') filterViewRecords();
       closeMobileAdminModal();
       showBanner('🔓 Admin Mode unlocked! Deletions are permanent.', true);
       if (pendingMobileAdminAction) {
@@ -994,8 +1014,10 @@
       mobileAdminPin = '';
       isMobileAdmin = false;
       pendingMobileAdminAction = null;
+      mobileSelectedIds.clear();
       sessionStorage.removeItem('mobile_admin_pin');
       updateMobileAdminUI();
+      if (currentTab === 'view') filterViewRecords();
       closeMobileAdminModal();
       showBanner('🔒 Admin Mode locked.', true);
     }
@@ -1437,8 +1459,12 @@
       suggestNextSNo();
     }
 
+    let mobileSelectedIds = new Set();
+    let lastRenderedMobileRecords = [];
+
     // View & Filter Records
     function loadViewRecords() {
+      mobileSelectedIds.clear();
       const vType = document.querySelector('input[name="viewType"]:checked').value;
       const records = vType === 'loading' ? loadingRecords : unloadingRecords;
       renderRecordsList(records);
@@ -1463,9 +1489,91 @@
       renderRecordsList(filtered);
     }
 
+    function updateMobileBulkUI() {
+      const cntEl = document.getElementById('mobileBulkCount');
+      const btn = document.getElementById('mobileBulkDeleteBtn');
+      const saCb = document.getElementById('mobileSelectAllCb');
+      const saTxt = document.getElementById('mobileSelectAllText');
+      const vType = document.querySelector('input[name="viewType"]:checked')?.value || 'loading';
+      const activeList = vType === 'loading' ? loadingRecords : unloadingRecords;
+      const validIds = new Set(activeList.map(r => r.id));
+      for (const id of Array.from(mobileSelectedIds)) {
+        if (!validIds.has(id)) mobileSelectedIds.delete(id);
+      }
+      const cnt = mobileSelectedIds.size;
+      if (cntEl) cntEl.textContent = cnt;
+      if (btn) btn.disabled = cnt === 0;
+      const allVis = lastRenderedMobileRecords.length > 0 && lastRenderedMobileRecords.every(r => mobileSelectedIds.has(r.id));
+      if (saCb) saCb.checked = allVis;
+      if (saTxt) saTxt.textContent = allVis ? `Deselect All (${lastRenderedMobileRecords.length})` : `Select All (${lastRenderedMobileRecords.length})`;
+    }
+
+    function toggleMobileCardSelect(id, checked) {
+      if (checked) mobileSelectedIds.add(id);
+      else mobileSelectedIds.delete(id);
+      const card = document.getElementById(`card-${id}`);
+      if (card) card.classList.toggle('selected', checked);
+      updateMobileBulkUI();
+    }
+
+    function toggleMobileSelectAll(checked) {
+      if (!isMobileAdmin) {
+        openMobileAdminModal(() => toggleMobileSelectAll(true));
+        return;
+      }
+      if (checked) {
+        lastRenderedMobileRecords.forEach(r => mobileSelectedIds.add(r.id));
+      } else {
+        lastRenderedMobileRecords.forEach(r => mobileSelectedIds.delete(r.id));
+      }
+      renderRecordsList(lastRenderedMobileRecords);
+    }
+
+    async function handleMobileBulkDelete() {
+      if (!isMobileAdmin) {
+        openMobileAdminModal(() => handleMobileBulkDelete());
+        return;
+      }
+      const ids = Array.from(mobileSelectedIds);
+      if (ids.length === 0) return;
+      const vType = document.querySelector('input[name="viewType"]:checked').value;
+      const tblName = vType === 'loading' ? 'loading_detention' : 'unloading_detention';
+
+      if (!confirm(`ADMIN PERMANENT DELETE:\n\nPermanently delete ${ids.length} selected ${vType} record(s)? They will never reflect again.`)) {
+        return;
+      }
+      try {
+        const res = await fetchWithTimeout(`${API_BASE}/api/bulk-delete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Pin': mobileAdminPin },
+          body: JSON.stringify({ resource: vType, ids })
+        }, 12000);
+        if (res.status === 403) {
+          alert('❌ Invalid or expired Admin PIN. Please unlock Admin Mode again.');
+          lockMobileAdmin();
+          return;
+        }
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.version) currentMobileVersion = data.version;
+          if (data.deletedIds) mergeMobileTombstones(data.deletedIds);
+          ids.forEach(id => addMobileTombstone(tblName, id));
+          mobileSelectedIds.clear();
+          showBanner(`Permanently deleted ${ids.length} ${vType} records.`, true);
+          await refreshRecords();
+        } else {
+          alert('Bulk delete failed.');
+        }
+      } catch (err) {
+        console.error(err);
+        alert('Network error during bulk delete.');
+      }
+    }
+
     function renderRecordsList(records) {
       const container = document.getElementById('recordsContainer');
       const vType = document.querySelector('input[name="viewType"]:checked').value;
+      lastRenderedMobileRecords = records || [];
 
       if (!records || records.length === 0) {
         container.innerHTML = `
@@ -1473,15 +1581,20 @@
             No records found for ${vType} detention.
           </div>
         `;
+        updateMobileBulkUI();
         return;
       }
 
       let html = '';
       records.forEach(r => {
+        const isChecked = mobileSelectedIds.has(r.id);
+        const cbHtml = isMobileAdmin
+          ? `<input type="checkbox" style="width: 18px; height: 18px; margin-right: 6px; vertical-align: middle;" ${isChecked ? 'checked' : ''} onchange="toggleMobileCardSelect('${r.id}', this.checked)">`
+          : '';
         html += `
-          <div class="record-card-win" id="card-${r.id}">
+          <div class="record-card-win ${isChecked ? 'selected' : ''}" id="card-${r.id}">
             <div class="rc-header">
-              <span class="rc-station">🚉 ${escapeHtml(r.station || 'UNKNOWN')}</span>
+              <span class="rc-station">${cbHtml}🚉 ${escapeHtml(r.station || 'UNKNOWN')}</span>
               <span class="rc-sno">S.No #${escapeHtml(String(r.sNo || ''))}</span>
             </div>
             <div class="rc-grid">
@@ -1501,6 +1614,7 @@
       });
 
       container.innerHTML = html;
+      updateMobileBulkUI();
     }
 
     // Edit Modal Management

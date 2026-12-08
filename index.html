@@ -106,6 +106,12 @@
         <button class="button-border toolbar-btn" id="btn-toolbar-delete" onclick="if(selectedId) confirmDelete(selectedId)" disabled title="Delete Selected">
           <span>❌</span> Delete
         </button>
+        <button class="button-border toolbar-btn" id="btn-toolbar-select-all" style="display: none;" onclick="toggleSelectAllActiveTab()" title="Select or Deselect All Visible Rows">
+          <span>☑️</span> <strong id="select-all-btn-text">Select All</strong>
+        </button>
+        <button class="button-border toolbar-btn" id="btn-toolbar-bulk-delete" style="display: none; color: #b91c1c;" onclick="confirmBulkDelete()" disabled title="Permanently delete all checked rows">
+          <span>🗑️</span> <strong>Delete Selected (<span id="bulk-delete-count">0</span>)</strong>
+        </button>
 
         <div class="toolbar-separator"></div>
 
@@ -173,6 +179,9 @@
               <table class="win-table">
                 <thead>
                   <tr>
+                    <th class="admin-select-col" style="width: 30px; text-align: center; display: none;">
+                      <input type="checkbox" id="select-all-loading" onclick="toggleSelectAllRows('loading', this.checked)" title="Select All Visible Loading Rows" />
+                    </th>
                     <th data-tab="loading" data-col="sNo" style="width: 45px; text-align: center;">S.NO<span class="sort-arrow"></span></th>
                     <th data-tab="loading" data-col="station" style="width: 140px;">STATION / SIDING<span class="sort-arrow"></span></th>
                     <th data-tab="loading" data-col="arrlTime" style="width: 125px;">TRAIN ARRL TIME<span class="sort-arrow"></span></th>
@@ -203,6 +212,9 @@
               <table class="win-table">
                 <thead>
                   <tr>
+                    <th class="admin-select-col" style="width: 30px; text-align: center; display: none;">
+                      <input type="checkbox" id="select-all-unloading" onclick="toggleSelectAllRows('unloading', this.checked)" title="Select All Visible Unloading Rows" />
+                    </th>
                     <th data-tab="unloading" data-col="sNo" style="width: 45px; text-align: center;">S.NO<span class="sort-arrow"></span></th>
                     <th data-tab="unloading" data-col="station" style="width: 140px;">STATION / SIDING<span class="sort-arrow"></span></th>
                     <th data-tab="unloading" data-col="arrlTime" style="width: 125px;">TRAIN ARRL TIME<span class="sort-arrow"></span></th>
@@ -246,6 +258,9 @@
                 <table class="win-table">
                   <thead>
                     <tr>
+                      <th class="admin-select-col" style="width: 30px; text-align: center; display: none;">
+                        <input type="checkbox" id="select-all-master" onclick="toggleSelectAllRows('master', this.checked)" title="Select All Visible Terminals" />
+                      </th>
                       <th style="width: 40px; text-align: center;">State</th>
                       <th data-tab="master" data-col="sNo" style="width: 35px; text-align: center;">#<span class="sort-arrow"></span></th>
                       <th data-tab="master" data-col="code" style="width: 65px;">Code<span class="sort-arrow"></span></th>
